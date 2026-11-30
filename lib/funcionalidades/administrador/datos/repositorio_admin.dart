@@ -45,6 +45,10 @@ class RepositorioAdmin {
     return hasta == null || hasta.isAfter(DateTime.now());
   }
 
+  /// Proveedor verificado (su solicitud fue aprobada por un administrador).
+  static bool esProveedor(Map<String, dynamic> usuario) =>
+      usuario['estadoProveedor'] == 'aprobado';
+
   /// `dias` = null → suspensión indefinida.
   Future<void> suspenderUsuario(
     String uid, {
@@ -169,6 +173,54 @@ class RepositorioAdmin {
         'estado': estado,
         if (nota != null && nota.trim().isNotEmpty) 'nota': nota.trim(),
       },
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Verificación de proveedores
+  // ---------------------------------------------------------------------------
+
+  /// `estado`: pendiente, aprobada, rechazada o revocada.
+  Future<List<Map<String, dynamic>>> solicitudesProveedor({
+    String estado = 'pendiente',
+  }) async {
+    final respuesta = await _api.enviar(
+      'GET',
+      '/admin/proveedores/solicitudes',
+      consulta: {'estado': estado},
+    );
+    return _lista(respuesta['datos']);
+  }
+
+  /// Datos de la solicitud con las fotos de la cédula (base64).
+  Future<Map<String, dynamic>> detalleSolicitudProveedor(String uid) {
+    return _api.enviar(
+      'GET',
+      '/admin/proveedores/solicitudes/${Uri.encodeComponent(uid)}',
+    );
+  }
+
+  Future<void> revisarSolicitudProveedor(
+    String uid, {
+    required bool aprobar,
+    String? motivo,
+  }) async {
+    await _api.enviar(
+      'PATCH',
+      '/admin/proveedores/solicitudes/${Uri.encodeComponent(uid)}',
+      datos: {
+        'decision': aprobar ? 'aprobar' : 'rechazar',
+        if (motivo != null && motivo.trim().isNotEmpty) 'motivo': motivo.trim(),
+      },
+    );
+  }
+
+  /// Quita la verificación de proveedor (vuelve a ser solo solicitante).
+  Future<void> revocarProveedor(String uid, String motivo) async {
+    await _api.enviar(
+      'POST',
+      '/admin/usuarios/${Uri.encodeComponent(uid)}/revocar-proveedor',
+      datos: {'motivo': motivo.trim()},
     );
   }
 

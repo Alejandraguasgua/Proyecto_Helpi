@@ -5,7 +5,7 @@ import '../../../nucleo/tema/colores_app.dart';
 import '../../bienvenida/presentacion/pantalla_bienvenida.dart';
 import '../../inicio/presentacion/pantalla_inicio.dart';
 import '../../registro/datos/repositorio_perfil.dart';
-import '../../registro/presentacion/pantalla_roles.dart';
+import '../../registro/presentacion/pantalla_datos.dart';
 import '../../terminos/presentacion/pantalla_terminos.dart';
 import '../datos/repositorio_admin.dart';
 
@@ -21,7 +21,9 @@ Future<Widget> destinoTrasSesion({User? usuario}) async {
 
   final perfil = await RepositorioPerfil().leer();
 
-  if (perfil == null) return const PantallaRoles();
+  // Registro único: todos empiezan como solicitantes. Para ser proveedor
+  // se envía una solicitud desde Mi perfil y la aprueba un administrador.
+  if (perfil == null) return const PantallaDatos();
   // Una suspensión temporal vencida ya no bloquea (el servidor la limpia).
   if (RepositorioAdmin.estaSuspendido(perfil)) {
     return PantallaSuspendida(

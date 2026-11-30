@@ -126,6 +126,85 @@ function estaSuspendido(perfil, ahora = new Date()) {
 }
 
 const MILISEGUNDOS_POR_DIA = 24 * 60 * 60 * 1000;
+
+/**
+ * Un usuario puede actuar como prestador (proveedor) solo si un
+ * administrador aprobó su solicitud de verificación.
+ */
+function esProveedorAprobado(perfil) {
+  return perfil?.estadoProveedor === 'aprobado';
+}
+
+/** Valida una cédula ecuatoriana (10 dígitos, provincia y dígito verificador). */
+function cedulaEcuatorianaValida(cedula) {
+  if (!/^[0-9]{10}$/.test(cedula)) return false;
+
+  const provincia = Number(cedula.slice(0, 2));
+  if (!((provincia >= 1 && provincia <= 24) || provincia === 30)) return false;
+  if (Number(cedula[2]) >= 6) return false;
+
+  const coeficientes = [2, 1, 2, 1, 2, 1, 2, 1, 2];
+  let suma = 0;
+
+  for (let i = 0; i < 9; i += 1) {
+    let valor = Number(cedula[i]) * coeficientes[i];
+    if (valor > 9) valor -= 9;
+    suma += valor;
+  }
+
+  return (10 - (suma % 10)) % 10 === Number(cedula[9]);
+}
+
+const TIPOS_DOCUMENTO_PROVEEDOR = ['cedula_frente', 'cedula_reverso', 'selfie'];
+const DOCUMENTOS_PROVEEDOR_OBLIGATORIOS = ['cedula_frente', 'cedula_reverso'];
+const BYTES_MAXIMOS_DOCUMENTO = 450 * 1024;
+
+/** Revisa que el texto base64 sea una imagen JPG, PNG o WEBP de tamaño razonable. */
+function imagenDocumento(base64) {
+  exigir(
+    typeof base64 === 'string' && base64.length > 0,
+    'Adjunta la foto del documento.',
+  );
+
+  const limpio = base64.replace(/^data:image\/[a-z]+;base64,/, '');
+
+  exigir(
+    /^[A-Za-z0-9+/=\s]+$/.test(limpio),
+    'La foto no tiene un formato válido.',
+  );
+
+  const bytes = Buffer.from(limpio, 'base64');
+
+  exigir(bytes.length >= 2 * 1024, 'La foto es demasiado pequeña o está dañada.');
+  exigir(
+    bytes.length <= BYTES_MAXIMOS_DOCUMENTO,
+    'La foto pesa demasiado. Usa una imagen de menos de 450 KB.',
+    413,
+  );
+
+  let contentType = null;
+
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    contentType = 'image/jpeg';
+  } else if (
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+  ) {
+    contentType = 'image/png';
+  } else if (
+    bytes.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    bytes.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    contentType = 'image/webp';
+  }
+
+  exigir(contentType, 'La foto debe ser JPG, PNG o WEBP.');
+
+  return {
+    contentType,
+    bytes: bytes.length,
+    imagenBase64: bytes.toString('base64'),
+  };
+}
 const ESTADOS_REPORTE_ATENDIDO = new Set(['resuelto', 'descartado']);
 
 function coordenadas(valor) {
@@ -281,6 +360,11 @@ class ServicioHelpi {
           ['solicitante', 'prestador'].includes(datos.rol),
           'Selecciona un rol válido.',
           400,
+        );
+        exigir(
+          datos.rol !== 'prestador' || esProveedorAprobado(usuarioExistente),
+          'Para ser prestador primero envía tu solicitud de proveedor y espera la aprobación del administrador.',
+          403,
         );
         camposPermitidos.rol = datos.rol;
       }
@@ -994,6 +1078,11 @@ class ServicioHelpi {
       let mensajeAviso;
 
       if (accion === 'aceptar') {
+        exigir(
+          esProveedorAprobado(perfil),
+          'Tu cuenta de proveedor todavía no está aprobada por un administrador.',
+          403,
+        );
         exigir(
           perfil.rol === 'prestador' && !esSolicitante,
           'Debes actuar como prestador de otra persona.',
@@ -1846,10 +1935,11 @@ class ServicioHelpi {
         (u) =>
           u.id !== solicitud.solicitanteUid &&
           u.rol === 'prestador' &&
-          u.suspendido !== true &&
-          !Array.isArray(u.categorias) ||
-  u.categorias.length === 0 ||
-  u.categorias.includes(solicitud.categoria),
+          esProveedorAprobado(u) &&
+          !estaSuspendido(u, this.reloj()) &&
+          (!Array.isArray(u.categorias) ||
+            u.categorias.length === 0 ||
+            u.categorias.includes(solicitud.categoria)),
       )
       .slice(0, 200);
 
@@ -2247,11 +2337,370 @@ class ServicioHelpi {
 
     return { correcto: true };
   }
+
+  // ---------------------------------------------------------------------------
+  // Verificación de proveedores
+  // ---------------------------------------------------------------------------
+
+  /** Solo se puede (re)enviar si no está aprobada ni en revisión. */
+  exigirPuedeSolicitarProveedor(perfil) {
+    exigir(
+      perfil.estadoProveedor !== 'aprobado',
+      'Tu cuenta ya está aprobada como proveedor.',
+      409,
+    );
+    exigir(
+      perfil.estadoProveedor !== 'pendiente',
+      'Tu solicitud ya está en revisión. Espera la respuesta del administrador.',
+      409,
+    );
+  }
+
+  /** Sube una foto (cédula frente/reverso o selfie) para la verificación. */
+  async subirDocumentoProveedor(uid, tipo, datos = {}) {
+    exigir(
+      TIPOS_DOCUMENTO_PROVEEDOR.includes(tipo),
+      'Tipo de documento no válido.',
+    );
+
+    const perfil = await this.perfil(uid);
+    this.exigirPuedeSolicitarProveedor(perfil);
+
+    const imagen = imagenDocumento(datos.imagenBase64);
+
+    await this.almacen.set(`documentos_proveedor/${uid}_${tipo}`, {
+      uid,
+      tipo,
+      ...imagen,
+      subido: this.reloj().toISOString(),
+    });
+
+    return { correcto: true, tipo, bytes: imagen.bytes };
+  }
+
+  /** Envía la solicitud para ser proveedor; queda pendiente de revisión. */
+  async enviarSolicitudProveedor(uid, datos = {}) {
+    const perfil = await this.perfil(uid);
+    this.exigirPuedeSolicitarProveedor(perfil);
+
+    const cedula = String(datos.cedula ?? '').trim();
+    exigir(
+      cedulaEcuatorianaValida(cedula),
+      'El número de cédula no es válido.',
+    );
+
+    exigir(
+      Array.isArray(datos.categorias) &&
+        datos.categorias.length >= 1 &&
+        datos.categorias.length <= categorias.length &&
+        datos.categorias.every((c) => categorias.includes(c)),
+      'Selecciona al menos una categoría válida.',
+    );
+
+    const experienciaAnios = datos.experienciaAnios;
+    exigir(
+      Number.isInteger(experienciaAnios) &&
+        experienciaAnios >= 0 &&
+        experienciaAnios <= 60,
+      'Indica tus años de experiencia (0 a 60).',
+    );
+
+    const descripcion = texto(
+      datos.descripcion,
+      'Descripción de tus servicios',
+      20,
+      600,
+    );
+    const disponibilidad = texto(
+      datos.disponibilidad,
+      'Disponibilidad',
+      3,
+      150,
+    );
+
+    // Las fotos obligatorias deben estar subidas.
+    for (const tipo of DOCUMENTOS_PROVEEDOR_OBLIGATORIOS) {
+      const documento = await this.almacen.get(
+        `documentos_proveedor/${uid}_${tipo}`,
+      );
+      exigir(
+        documento,
+        tipo === 'cedula_frente'
+          ? 'Falta la foto del frente de la cédula.'
+          : 'Falta la foto del reverso de la cédula.',
+      );
+    }
+
+    const selfie = await this.almacen.get(`documentos_proveedor/${uid}_selfie`);
+
+    // Una misma cédula no puede usarse en dos cuentas.
+    const conMismaCedula = await this.listarTodo(
+      'solicitudes_proveedor',
+      'cedula',
+      cedula,
+    );
+    exigir(
+      !conMismaCedula.some(
+        (s) => s.uid !== uid && ['pendiente', 'aprobada'].includes(s.estado),
+      ),
+      'Esta cédula ya está registrada en otra cuenta.',
+      409,
+    );
+
+    const ahoraIso = this.reloj().toISOString();
+    const categoriasElegidas = [...new Set(datos.categorias)];
+
+    const solicitud = {
+      id: uid,
+      uid,
+      nombre: perfil.nombre ?? '',
+      correo: perfil.correo ?? '',
+      telefono: perfil.telefono ?? '',
+      ciudad: perfil.ciudad ?? '',
+      sector: perfil.sector ?? '',
+      cedula,
+      categorias: categoriasElegidas,
+      experienciaAnios,
+      descripcion,
+      disponibilidad,
+      tieneSelfie: Boolean(selfie),
+      estado: 'pendiente',
+      motivoRechazo: null,
+      enviada: ahoraIso,
+      revisadaPor: null,
+      revisadaEn: null,
+    };
+
+    await this.almacen.atomic(async (transaccion) => {
+      const actual = await transaccion.get(`usuarios/${uid}`);
+      exigir(actual, 'El usuario no existe.', 404);
+      this.exigirPuedeSolicitarProveedor(actual);
+
+      transaccion.set(`solicitudes_proveedor/${uid}`, solicitud);
+      transaccion.set(`usuarios/${uid}`, {
+        ...actual,
+        estadoProveedor: 'pendiente',
+        motivoRechazoProveedor: null,
+      });
+    });
+
+    return solicitud;
+  }
+
+  /** Estado de la solicitud de proveedor del propio usuario (sin fotos). */
+  async miSolicitudProveedor(uid) {
+    const perfil = await this.almacen.get(`usuarios/${uid}`);
+    exigir(perfil, 'El usuario no existe.', 404);
+
+    const solicitud = await this.almacen.get(`solicitudes_proveedor/${uid}`);
+    const documentos = {};
+
+    for (const tipo of TIPOS_DOCUMENTO_PROVEEDOR) {
+      documentos[tipo] = Boolean(
+        await this.almacen.get(`documentos_proveedor/${uid}_${tipo}`),
+      );
+    }
+
+    return {
+      estadoProveedor: perfil.estadoProveedor ?? null,
+      motivoRechazo: perfil.motivoRechazoProveedor ?? null,
+      solicitud,
+      documentos,
+    };
+  }
+
+  async listarSolicitudesProveedorAdmin(estado = 'pendiente') {
+    exigir(
+      ['pendiente', 'aprobada', 'rechazada', 'revocada'].includes(estado),
+      'Estado no válido.',
+    );
+
+    const datos = await this.listarTodo('solicitudes_proveedor', 'estado', estado);
+
+    datos.sort((a, b) =>
+      String(b.enviada || '').localeCompare(String(a.enviada || '')),
+    );
+
+    return { datos };
+  }
+
+  /** Detalle de una solicitud, con las fotos para revisarlas. */
+  async obtenerSolicitudProveedorAdmin(uid) {
+    const solicitud = await this.almacen.get(`solicitudes_proveedor/${uid}`);
+    exigir(solicitud, 'La solicitud no existe.', 404);
+
+    const documentos = {};
+
+    for (const tipo of TIPOS_DOCUMENTO_PROVEEDOR) {
+      const documento = await this.almacen.get(
+        `documentos_proveedor/${uid}_${tipo}`,
+      );
+      documentos[tipo] = documento
+        ? {
+            contentType: documento.contentType,
+            imagenBase64: documento.imagenBase64,
+          }
+        : null;
+    }
+
+    return { ...solicitud, documentos };
+  }
+
+  /** El administrador aprueba o rechaza la solicitud de proveedor. */
+  async revisarSolicitudProveedorAdmin(admin, uid, datos = {}) {
+    const decision = datos.decision;
+
+    exigir(
+      ['aprobar', 'rechazar'].includes(decision),
+      'La decisión debe ser "aprobar" o "rechazar".',
+    );
+
+    const motivo =
+      decision === 'rechazar'
+        ? texto(datos.motivo, 'Motivo del rechazo', 5, 300)
+        : null;
+
+    const ahoraIso = this.reloj().toISOString();
+
+    const solicitud = await this.almacen.atomic(async (transaccion) => {
+      const actual = await transaccion.get(`solicitudes_proveedor/${uid}`);
+      const perfil = await transaccion.get(`usuarios/${uid}`);
+
+      exigir(actual, 'La solicitud no existe.', 404);
+      exigir(perfil, 'El usuario no existe.', 404);
+      exigir(
+        actual.estado === 'pendiente',
+        'Esta solicitud ya fue revisada.',
+        409,
+      );
+
+      transaccion.set(`solicitudes_proveedor/${uid}`, {
+        ...actual,
+        estado: decision === 'aprobar' ? 'aprobada' : 'rechazada',
+        motivoRechazo: motivo,
+        revisadaPor: admin.uid,
+        revisadaEn: ahoraIso,
+      });
+
+      transaccion.set(
+        `usuarios/${uid}`,
+        decision === 'aprobar'
+          ? {
+              ...perfil,
+              estadoProveedor: 'aprobado',
+              motivoRechazoProveedor: null,
+              categorias: actual.categorias,
+              experienciaAnios: actual.experienciaAnios,
+              disponibilidad: actual.disponibilidad,
+              cedulaVerificada: true,
+              proveedorAprobadoEn: ahoraIso,
+            }
+          : {
+              ...perfil,
+              estadoProveedor: 'rechazado',
+              motivoRechazoProveedor: motivo,
+            },
+      );
+
+      return actual;
+    });
+
+    // Si se rechaza, se borran las fotos: deberá subirlas de nuevo.
+    if (decision === 'rechazar') {
+      for (const tipo of TIPOS_DOCUMENTO_PROVEEDOR) {
+        await this.almacen.delete(`documentos_proveedor/${uid}_${tipo}`);
+      }
+    }
+
+    const aviso =
+      decision === 'aprobar'
+        ? this.crearAvisoAdmin(
+            uid,
+            '¡Ya eres proveedor en Helpi!',
+            'Tu solicitud fue aprobada. Ve a Mi perfil y cambia tu rol a ' +
+              'Prestador para empezar a ofrecer tus servicios.',
+          )
+        : this.crearAvisoAdmin(
+            uid,
+            'Solicitud de proveedor rechazada',
+            `Motivo: ${motivo} Puedes corregir tus datos y enviarla de nuevo ` +
+              'desde Mi perfil.',
+          );
+
+    await this.almacen.set(aviso.ruta, aviso.datos);
+
+    await this.registrarAccionAdmin(
+      admin,
+      decision === 'aprobar' ? 'proveedor_aprobado' : 'proveedor_rechazado',
+      'usuario',
+      uid,
+      { nombre: solicitud.nombre ?? null, motivo },
+    );
+
+    return {
+      correcto: true,
+      estado: decision === 'aprobar' ? 'aprobada' : 'rechazada',
+    };
+  }
+
+  /** Quita la verificación a un proveedor; vuelve a ser solo solicitante. */
+  async revocarProveedorAdmin(admin, uid, datos = {}) {
+    const motivo = texto(datos.motivo, 'Motivo', 5, 300);
+    const ahoraIso = this.reloj().toISOString();
+
+    const perfil = await this.almacen.atomic(async (transaccion) => {
+      const actual = await transaccion.get(`usuarios/${uid}`);
+      const solicitud = await transaccion.get(`solicitudes_proveedor/${uid}`);
+
+      exigir(actual, 'El usuario no existe.', 404);
+      exigir(
+        esProveedorAprobado(actual),
+        'Este usuario no es un proveedor aprobado.',
+        409,
+      );
+
+      transaccion.set(`usuarios/${uid}`, {
+        ...actual,
+        rol: 'solicitante',
+        estadoProveedor: 'revocado',
+        motivoRechazoProveedor: motivo,
+        cedulaVerificada: false,
+      });
+
+      if (solicitud) {
+        transaccion.set(`solicitudes_proveedor/${uid}`, {
+          ...solicitud,
+          estado: 'revocada',
+          motivoRechazo: motivo,
+          revisadaPor: admin.uid,
+          revisadaEn: ahoraIso,
+        });
+      }
+
+      return actual;
+    });
+
+    const aviso = this.crearAvisoAdmin(
+      uid,
+      'Ya no eres proveedor verificado',
+      `Un administrador quitó tu verificación de proveedor. Motivo: ${motivo}`,
+    );
+    await this.almacen.set(aviso.ruta, aviso.datos);
+
+    await this.registrarAccionAdmin(admin, 'proveedor_revocado', 'usuario', uid, {
+      nombre: perfil.nombre ?? null,
+      motivo,
+    });
+
+    return { correcto: true };
+  }
 }
 
 module.exports = {
   ServicioHelpi,
   estaSuspendido,
+  esProveedorAprobado,
+  cedulaEcuatorianaValida,
   ErrorHelpi,
   exigir,
   texto,

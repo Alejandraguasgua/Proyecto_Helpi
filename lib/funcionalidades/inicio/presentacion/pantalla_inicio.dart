@@ -28,6 +28,7 @@ import 'package:firebase_core/firebase_core.dart';
 import '../../bienvenida/presentacion/pantalla_bienvenida.dart';
 import '../../administrador/datos/repositorio_admin.dart';
 import '../../administrador/presentacion/pantalla_admin.dart';
+import '../../proveedor/presentacion/pantalla_solicitud_proveedor.dart';
 
 import '../../../nucleo/servicios/servicio_notificaciones.dart';
 
@@ -75,6 +76,13 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
   Uint8List? _foto;
 
   bool get _esPrestador => _perfil['rol'] == 'prestador';
+
+  /// pendiente | aprobado | rechazado | revocado | '' (nunca lo pidió)
+  String get _estadoProveedor =>
+      (_perfil['estadoProveedor'] ?? '').toString();
+
+  /// Solo un proveedor aprobado por el administrador puede usar el rol Prestador.
+  bool get _proveedorAprobado => _estadoProveedor == 'aprobado';
 
   String get _nombre {
     return (_perfil['nombre'] ?? '').toString().trim();
@@ -281,8 +289,25 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
     }
   }
 
+  Future<void> _abrirSolicitudProveedor() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => const PantallaSolicitudProveedor(),
+      ),
+    );
+
+    // Al volver, relee el perfil para ver el nuevo estado de la solicitud.
+    if (mounted) _cargarPerfil();
+  }
+
   Future<void> _cambiarRol(String rol) async {
     if (_guardandoRol || rol == _perfil['rol']) return;
+
+    // Para ser prestador primero hay que ser proveedor verificado.
+    if (rol == 'prestador' && !_proveedorAprobado) {
+      await _abrirSolicitudProveedor();
+      return;
+    }
 
     setState(() => _guardandoRol = true);
 
@@ -291,6 +316,8 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
       try {
         actualizado = await RepositorioPerfil().actualizarCampos({'rol': rol});
       } catch (_) {
+        // El cambio a prestador siempre lo valida el servidor.
+        if (rol == 'prestador') rethrow;
         actualizado = <String, dynamic>{..._perfil, 'rol': rol};
         await RepositorioPerfil().guardar(actualizado);
       }
@@ -305,15 +332,102 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
           if (_foto != null) 'foto': _foto,
         };
       });
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
-        aviso(context, 'No pudimos guardar el cambio de rol.');
+        final mensaje = error.toString().replaceFirst('Exception: ', '').trim();
+        aviso(
+          context,
+          rol == 'prestador' && mensaje.isNotEmpty
+              ? mensaje
+              : 'No pudimos guardar el cambio de rol.',
+        );
       }
     } finally {
       if (mounted) {
         setState(() => _guardandoRol = false);
       }
     }
+  }
+
+  /// Tarjeta en Mi perfil con el estado de la solicitud para ser proveedor.
+  Widget _tarjetaProveedor() {
+    final motivo = (_perfil['motivoRechazoProveedor'] ?? '').toString().trim();
+
+    final IconData icono;
+    final Color color;
+    final String titulo;
+    final String texto;
+    final String? accion;
+
+    switch (_estadoProveedor) {
+      case 'aprobado':
+        icono = Icons.verified;
+        color = Colors.green.shade700;
+        titulo = 'Proveedor verificado';
+        texto = 'Tu identidad fue verificada. Ya puedes usar el rol Prestador.';
+        accion = null;
+      case 'pendiente':
+        icono = Icons.hourglass_top_rounded;
+        color = ColoresApp.verdeAzulado;
+        titulo = 'Solicitud de proveedor en revisión';
+        texto = 'Un administrador está revisando tus datos y tu cédula.';
+        accion = 'Ver solicitud';
+      case 'rechazado':
+        icono = Icons.error_outline;
+        color = ColoresApp.coral;
+        titulo = 'Solicitud de proveedor rechazada';
+        texto = motivo.isNotEmpty
+            ? 'Motivo: $motivo'
+            : 'Puedes corregir tus datos y enviarla de nuevo.';
+        accion = 'Enviar de nuevo';
+      case 'revocado':
+        icono = Icons.remove_moderator_outlined;
+        color = ColoresApp.coral;
+        titulo = 'Verificación de proveedor retirada';
+        texto = motivo.isNotEmpty
+            ? 'Motivo: $motivo'
+            : 'Puedes enviar una nueva solicitud.';
+        accion = 'Solicitar de nuevo';
+      default:
+        icono = Icons.handyman_outlined;
+        color = ColoresApp.verdeAzulado;
+        titulo = '¿Quieres ofrecer tus servicios?';
+        texto =
+            'Envía tu solicitud con tu cédula para convertirte en '
+            'proveedor verificado.';
+        accion = 'Quiero ser proveedor';
+    }
+
+    return TarjetaHelpi(
+      color: ColoresApp.verdeMenta,
+      child: Row(
+        children: [
+          Icon(icono, color: color, size: 30),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  titulo,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: ColoresApp.azulMarino,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(texto, style: const TextStyle(fontSize: 13)),
+              ],
+            ),
+          ),
+          if (accion != null)
+            TextButton(
+              onPressed: _abrirSolicitudProveedor,
+              child: Text(accion),
+            ),
+        ],
+      ),
+    );
   }
 
   Future<void> _editarPerfil() async {
@@ -1086,6 +1200,9 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
                           : (_) => _cambiarRol('solicitante'),
                     ),
                     ChoiceChip(
+                      avatar: _proveedorAprobado
+                          ? null
+                          : const Icon(Icons.lock_outline, size: 16),
                       label: const Text('Prestador'),
                       selected: _esPrestador,
                       selectedColor: ColoresApp.verdeMenta,
@@ -1095,6 +1212,8 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
                     ),
                   ],
                 ),
+                const SizedBox(height: 12),
+                _tarjetaProveedor(),
                 const SizedBox(height: 16),
 
                 _datoPerfil('Teléfono', '${_perfil['telefono'] ?? ''}'),

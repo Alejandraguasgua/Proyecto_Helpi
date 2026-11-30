@@ -7,6 +7,7 @@ const {
   ServicioHelpi,
   ErrorHelpi,
   estaSuspendido,
+  cedulaEcuatorianaValida,
 } = require('../src/dominio');
 
 class AlmacenEnMemoria {
@@ -142,6 +143,7 @@ function crearEscenarioBase() {
     uid: uidPrestador,
     nombre: 'Pedro Prestador',
     rol: 'prestador',
+    estadoProveedor: 'aprobado',
     perfilCompleto: true,
     suspendido: false,
     terminosAceptados,
@@ -151,6 +153,7 @@ function crearEscenarioBase() {
     uid: uidTercero,
     nombre: 'Carlos Tercero',
     rol: 'prestador',
+    estadoProveedor: 'aprobado',
     perfilCompleto: true,
     suspendido: false,
     terminosAceptados,
@@ -1150,6 +1153,8 @@ test('Corrección de Términos y Mis servicios: aceptación, cambio de rol, pres
     ciudad: 'Riobamba',
     sector: 'Centro',
     rol: 'solicitante',
+    // Proveedora ya aprobada que hoy usa el rol de solicitante.
+    estadoProveedor: 'aprobado',
     perfilCompleto: true,
     suspendido: false,
     terminosAceptados: null,
@@ -2240,4 +2245,211 @@ test('Campanita: cuenta solo las notificaciones sin leer del usuario', async () 
   assert.deepEqual(await servicio.contarNotificacionesSinLeer('usuario_1'), {
     total: 2,
   });
+});
+
+
+// -----------------------------------------------------------------------------
+// Verificación de proveedores
+// -----------------------------------------------------------------------------
+
+// JPEG mínimo válido (cabecera FF D8 FF) relleno hasta ~3 KB.
+const JPEG_PRUEBA = Buffer.concat([
+  Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+  Buffer.alloc(3000, 1),
+]).toString('base64');
+
+const CEDULA_VALIDA = '1710034065';
+
+function escenarioProveedor() {
+  const base = crearEscenarioBase();
+  const admin = { uid: 'admin_1', correo: 'admin@helpi.ec' };
+  return { ...base, admin };
+}
+
+async function enviarSolicitudCompleta(servicio, uid, extra = {}) {
+  await servicio.subirDocumentoProveedor(uid, 'cedula_frente', {
+    imagenBase64: JPEG_PRUEBA,
+  });
+  await servicio.subirDocumentoProveedor(uid, 'cedula_reverso', {
+    imagenBase64: JPEG_PRUEBA,
+  });
+
+  return servicio.enviarSolicitudProveedor(uid, {
+    cedula: CEDULA_VALIDA,
+    categorias: ['Reparaciones', 'Hogar'],
+    experienciaAnios: 3,
+    descripcion: 'Arreglo tuberías, puertas y pequeños daños del hogar.',
+    disponibilidad: 'Lunes a viernes por la tarde',
+    ...extra,
+  });
+}
+
+test('Cédula ecuatoriana: valida dígito verificador y provincia', () => {
+  assert.equal(cedulaEcuatorianaValida('1710034065'), true);
+  assert.equal(cedulaEcuatorianaValida('1710034066'), false);
+  assert.equal(cedulaEcuatorianaValida('9910034065'), false);
+  assert.equal(cedulaEcuatorianaValida('17100340'), false);
+  assert.equal(cedulaEcuatorianaValida('abcdefghij'), false);
+});
+
+test('Proveedor: un solicitante no puede cambiarse a prestador sin aprobación', async () => {
+  const { servicio, uidSolicitante } = escenarioProveedor();
+
+  await assert.rejects(
+    servicio.actualizarPerfil(uidSolicitante, { rol: 'prestador' }),
+    (e) => e instanceof ErrorHelpi && e.estado === 403,
+  );
+});
+
+test('Proveedor: no puede aceptar solicitudes si no está aprobado', async () => {
+  const { almacen, servicio, solicitudId, uidPrestador } = escenarioProveedor();
+
+  const perfil = await almacen.get(`usuarios/${uidPrestador}`);
+  almacen.datos.set(`usuarios/${uidPrestador}`, {
+    ...perfil,
+    estadoProveedor: 'pendiente',
+  });
+
+  await assert.rejects(
+    servicio.cambiarEstado(uidPrestador, solicitudId, 'aceptar'),
+    (e) => e instanceof ErrorHelpi && e.estado === 403,
+  );
+});
+
+test('Proveedor: envío, validaciones y aprobación del administrador', async () => {
+  const { almacen, servicio, admin, uidSolicitante } = escenarioProveedor();
+
+  // Sin fotos no se puede enviar.
+  await assert.rejects(
+    servicio.enviarSolicitudProveedor(uidSolicitante, {
+      cedula: CEDULA_VALIDA,
+      categorias: ['Hogar'],
+      experienciaAnios: 1,
+      descripcion: 'Descripción suficientemente larga de mis servicios.',
+      disponibilidad: 'Fines de semana',
+    }),
+    (e) => e instanceof ErrorHelpi && /frente/.test(e.message),
+  );
+
+  // Imagen que no es JPG/PNG/WEBP.
+  await assert.rejects(
+    servicio.subirDocumentoProveedor(uidSolicitante, 'cedula_frente', {
+      imagenBase64: Buffer.alloc(3000, 7).toString('base64'),
+    }),
+    (e) => e instanceof ErrorHelpi && e.estado === 400,
+  );
+
+  // Cédula inválida.
+  await assert.rejects(
+    enviarSolicitudCompleta(servicio, uidSolicitante, { cedula: '1234567890' }),
+    (e) => e instanceof ErrorHelpi && /cédula/.test(e.message),
+  );
+
+  const enviada = await enviarSolicitudCompleta(servicio, uidSolicitante);
+  assert.equal(enviada.estado, 'pendiente');
+  assert.equal(
+    (await almacen.get(`usuarios/${uidSolicitante}`)).estadoProveedor,
+    'pendiente',
+  );
+
+  // Mientras está en revisión no se puede reenviar.
+  await assert.rejects(
+    enviarSolicitudCompleta(servicio, uidSolicitante),
+    (e) => e instanceof ErrorHelpi && e.estado === 409,
+  );
+
+  const pendientes = await servicio.listarSolicitudesProveedorAdmin('pendiente');
+  assert.equal(pendientes.datos.length, 1);
+
+  const detalle = await servicio.obtenerSolicitudProveedorAdmin(uidSolicitante);
+  assert.ok(detalle.documentos.cedula_frente.imagenBase64);
+  assert.equal(detalle.documentos.selfie, null);
+
+  await servicio.revisarSolicitudProveedorAdmin(admin, uidSolicitante, {
+    decision: 'aprobar',
+  });
+
+  const perfil = await almacen.get(`usuarios/${uidSolicitante}`);
+  assert.equal(perfil.estadoProveedor, 'aprobado');
+  assert.deepEqual(perfil.categorias, ['Reparaciones', 'Hogar']);
+  assert.equal(perfil.cedulaVerificada, true);
+
+  // Ya aprobado: puede cambiarse a prestador.
+  await servicio.actualizarPerfil(uidSolicitante, { rol: 'prestador' });
+  assert.equal((await almacen.get(`usuarios/${uidSolicitante}`)).rol, 'prestador');
+
+  // Recibe la alerta flotante.
+  const avisos = documentosDe(almacen, 'notificaciones').filter(
+    (n) => n.uid === uidSolicitante && n.tipo === 'aviso_admin',
+  );
+  assert.equal(avisos.length, 1);
+
+  // No se puede revisar dos veces.
+  await assert.rejects(
+    servicio.revisarSolicitudProveedorAdmin(admin, uidSolicitante, {
+      decision: 'rechazar',
+      motivo: 'Otra vez',
+    }),
+    (e) => e instanceof ErrorHelpi && e.estado === 409,
+  );
+});
+
+test('Proveedor: rechazo borra las fotos y permite reenviar; cédula única', async () => {
+  const { almacen, servicio, admin, uidSolicitante, uidTercero } =
+    escenarioProveedor();
+
+  await enviarSolicitudCompleta(servicio, uidSolicitante);
+
+  await assert.rejects(
+    servicio.revisarSolicitudProveedorAdmin(admin, uidSolicitante, {
+      decision: 'rechazar',
+    }),
+    (e) => e instanceof ErrorHelpi && e.estado === 400,
+  );
+
+  await servicio.revisarSolicitudProveedorAdmin(admin, uidSolicitante, {
+    decision: 'rechazar',
+    motivo: 'La foto de la cédula está borrosa.',
+  });
+
+  const perfil = await almacen.get(`usuarios/${uidSolicitante}`);
+  assert.equal(perfil.estadoProveedor, 'rechazado');
+  assert.match(perfil.motivoRechazoProveedor, /borrosa/);
+  assert.equal(
+    await almacen.get(`documentos_proveedor/${uidSolicitante}_cedula_frente`),
+    null,
+  );
+
+  // Puede volver a enviarla.
+  const reenviada = await enviarSolicitudCompleta(servicio, uidSolicitante);
+  assert.equal(reenviada.estado, 'pendiente');
+
+  // Otra cuenta no puede usar la misma cédula mientras esté en revisión.
+  const tercero = await almacen.get(`usuarios/${uidTercero}`);
+  almacen.datos.set(`usuarios/${uidTercero}`, {
+    ...tercero,
+    estadoProveedor: null,
+    rol: 'solicitante',
+  });
+  await assert.rejects(
+    enviarSolicitudCompleta(servicio, uidTercero),
+    (e) => e instanceof ErrorHelpi && e.estado === 409,
+  );
+});
+
+test('Proveedor: el administrador puede quitar la verificación', async () => {
+  const { almacen, servicio, admin, uidPrestador } = escenarioProveedor();
+
+  await servicio.revocarProveedorAdmin(admin, uidPrestador, {
+    motivo: 'Documentos falsos',
+  });
+
+  const perfil = await almacen.get(`usuarios/${uidPrestador}`);
+  assert.equal(perfil.estadoProveedor, 'revocado');
+  assert.equal(perfil.rol, 'solicitante');
+
+  await assert.rejects(
+    servicio.revocarProveedorAdmin(admin, uidPrestador, { motivo: 'Otra vez' }),
+    (e) => e instanceof ErrorHelpi && e.estado === 409,
+  );
 });

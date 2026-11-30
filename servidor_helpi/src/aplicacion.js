@@ -500,6 +500,25 @@ function crearAplicacion({ almacen, auth, db }) {
     ),
   );
 
+  // --- Solicitud para ser proveedor (verificación con cédula) ---
+
+  registrarRuta('get', '/proveedor/solicitud', (solicitud) =>
+    servicio.miSolicitudProveedor(solicitud.usuario.uid),
+  );
+
+  // Sube una foto: cedula_frente, cedula_reverso o selfie.
+  registrarRuta('post', '/proveedor/documentos/:tipo', (solicitud) =>
+    servicio.subirDocumentoProveedor(
+      solicitud.usuario.uid,
+      solicitud.params.tipo,
+      solicitud.body,
+    ),
+  );
+
+  registrarRuta('post', '/proveedor/solicitud', (solicitud) =>
+    servicio.enviarSolicitudProveedor(solicitud.usuario.uid, solicitud.body),
+  );
+
   // Número que se muestra en la campanita de notificaciones.
   registrarRuta('get', '/notificaciones/sin-leer', (solicitud) =>
     servicio.contarNotificacionesSinLeer(solicitud.usuario.uid),
@@ -791,6 +810,56 @@ function crearAplicacion({ almacen, auth, db }) {
       );
 
       return { correcto: true, admin: darPermiso };
+    },
+  );
+
+  registrarRuta(
+    'get',
+    '/admin/proveedores/solicitudes',
+    async (solicitud) => {
+      verificarAdministrador(solicitud);
+
+      return servicio.listarSolicitudesProveedorAdmin(
+        solicitud.query.estado || 'pendiente',
+      );
+    },
+  );
+
+  registrarRuta(
+    'get',
+    '/admin/proveedores/solicitudes/:id',
+    async (solicitud) => {
+      verificarAdministrador(solicitud);
+
+      return servicio.obtenerSolicitudProveedorAdmin(identificador(solicitud));
+    },
+  );
+
+  registrarRuta(
+    'patch',
+    '/admin/proveedores/solicitudes/:id',
+    async (solicitud) => {
+      const admin = verificarAdministrador(solicitud);
+
+      return servicio.revisarSolicitudProveedorAdmin(
+        admin,
+        identificador(solicitud),
+        solicitud.body,
+      );
+    },
+  );
+
+  registrarRuta(
+    'post',
+    '/admin/usuarios/:id/revocar-proveedor',
+    async (solicitud) => {
+      const admin = verificarAdministrador(solicitud);
+
+      return servicio.revocarProveedorAdmin(
+        admin,
+        identificador(solicitud),
+        solicitud.body,
+      );
     },
   );
 

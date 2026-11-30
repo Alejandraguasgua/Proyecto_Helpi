@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -47,7 +50,7 @@ class _EstadoPantallaAdmin extends State<PantallaAdmin> {
         }
 
         return DefaultTabController(
-          length: 5,
+          length: 7,
           child: Scaffold(
             appBar: AppBar(
               title: const Text('Panel de administración'),
@@ -74,7 +77,12 @@ class _EstadoPantallaAdmin extends State<PantallaAdmin> {
                 indicatorColor: ColoresApp.verdeAzulado,
                 tabs: [
                   Tab(icon: Icon(Icons.dashboard_outlined), text: 'Resumen'),
-                  Tab(icon: Icon(Icons.people_outline), text: 'Usuarios'),
+                  Tab(icon: Icon(Icons.person_outline), text: 'Solicitantes'),
+                  Tab(
+                    icon: Icon(Icons.volunteer_activism_outlined),
+                    text: 'Proveedores',
+                  ),
+                  Tab(icon: Icon(Icons.verified_user_outlined), text: 'Verificación'),
                   Tab(icon: Icon(Icons.work_outline), text: 'Solicitudes'),
                   Tab(icon: Icon(Icons.flag_outlined), text: 'Reportes'),
                   Tab(icon: Icon(Icons.history), text: 'Historial'),
@@ -89,7 +97,9 @@ class _EstadoPantallaAdmin extends State<PantallaAdmin> {
                     child: TabBarView(
                       children: [
                         _Resumen(repo: _repo),
-                        _ListaUsuarios(repo: _repo),
+                        _ListaUsuarios(repo: _repo, proveedores: false),
+                        _ListaUsuarios(repo: _repo, proveedores: true),
+                        _ListaVerificacion(repo: _repo),
                         _ListaSolicitudes(repo: _repo),
                         _ListaReportes(repo: _repo),
                         _Historial(repo: _repo),
@@ -677,6 +687,32 @@ class _AccionesUsuario {
     );
   }
 
+  Future<bool> revocarProveedor(
+    BuildContext context,
+    String uid,
+    String nombre,
+  ) async {
+    final motivo = await _pedirTexto(
+      context,
+      titulo: 'Quitar verificación a $nombre',
+      descripcion:
+          'Volverá a ser solo solicitante y no podrá aceptar servicios. '
+          'Podrá enviar una nueva solicitud más adelante.',
+      etiqueta: 'Motivo',
+      accion: 'Quitar verificación',
+      obligatorio: true,
+      minimo: 5,
+      peligrosa: true,
+    );
+    if (motivo == null || !context.mounted) return false;
+
+    return _ejecutar(
+      context,
+      () => repo.revocarProveedor(uid, motivo),
+      '$nombre ya no es proveedor verificado.',
+    );
+  }
+
   Future<bool> _ejecutar(
     BuildContext context,
     Future<void> Function() accion,
@@ -746,9 +782,14 @@ class _Resumen extends StatelessWidget {
         children: [
           _dato('Usuarios', repo.contar('usuarios'), Icons.people_outline),
           _dato(
-            'Prestadores',
-            repo.contar('usuarios', campo: 'rol', valor: 'prestador'),
+            'Proveedores verificados',
+            repo.contar('usuarios', campo: 'estadoProveedor', valor: 'aprobado'),
             Icons.volunteer_activism_outlined,
+          ),
+          _dato(
+            'Por verificar',
+            repo.solicitudesProveedor().then((lista) => lista.length),
+            Icons.verified_user_outlined,
           ),
           _dato(
             'Suspendidos',
@@ -792,23 +833,28 @@ class _Resumen extends StatelessWidget {
 // -----------------------------------------------------------------------------
 
 class _ListaUsuarios extends StatefulWidget {
-  const _ListaUsuarios({required this.repo});
+  const _ListaUsuarios({required this.repo, required this.proveedores});
 
   final RepositorioAdmin repo;
+
+  /// true = pestaña Proveedores (verificados); false = pestaña Solicitantes.
+  final bool proveedores;
 
   @override
   State<_ListaUsuarios> createState() => _EstadoListaUsuarios();
 }
 
 class _EstadoListaUsuarios extends State<_ListaUsuarios> {
-  static const _filtros = [
-    'Todos',
-    'Solicitantes',
-    'Prestadores',
-    'Suspendidos',
-    'Con reportes',
-    'Administradores',
-  ];
+  List<String> get _filtros => widget.proveedores
+      ? const ['Todos', 'Suspendidos', 'Con reportes', 'Administradores']
+      : const [
+          'Todos',
+          'Quieren ser proveedor',
+          'Rechazados',
+          'Suspendidos',
+          'Con reportes',
+          'Administradores',
+        ];
 
   late final Stream<List<Map<String, dynamic>>> _flujo = widget.repo.usuarios();
 
@@ -816,11 +862,15 @@ class _EstadoListaUsuarios extends State<_ListaUsuarios> {
   String _filtro = 'Todos';
 
   bool _pasaFiltro(Map<String, dynamic> u) {
+    // Cada pestaña muestra solo su tipo de usuario.
+    if (RepositorioAdmin.esProveedor(u) != widget.proveedores) return false;
+
     switch (_filtro) {
-      case 'Solicitantes':
-        return u['rol'] == 'solicitante';
-      case 'Prestadores':
-        return u['rol'] == 'prestador';
+      case 'Quieren ser proveedor':
+        return u['estadoProveedor'] == 'pendiente';
+      case 'Rechazados':
+        return u['estadoProveedor'] == 'rechazado' ||
+            u['estadoProveedor'] == 'revocado';
       case 'Suspendidos':
         return RepositorioAdmin.estaSuspendido(u);
       case 'Con reportes':
@@ -901,7 +951,13 @@ class _EstadoListaUsuarios extends State<_ListaUsuarios> {
                 );
 
               if (lista.isEmpty) {
-                return const Center(child: Text('Sin resultados.'));
+                return Center(
+                  child: Text(
+                    widget.proveedores
+                        ? 'No hay proveedores con este filtro.'
+                        : 'No hay solicitantes con este filtro.',
+                  ),
+                );
               }
 
               return ListView.separated(
@@ -948,7 +1004,10 @@ class _EstadoListaUsuarios extends State<_ListaUsuarios> {
                                 ),
                                 Text('${u['correo'] ?? ''}'),
                                 Text(
-                                  '${u['rol'] ?? ''} · ${u['ciudad'] ?? ''}',
+                                  widget.proveedores && u['categorias'] is List
+                                      ? '${(u['categorias'] as List).join(', ')} · ${u['ciudad'] ?? ''}'
+                                      : '${u['ciudad'] ?? ''}'
+                                            '${u['estadoProveedor'] == 'pendiente' ? ' · Solicitud de proveedor pendiente' : ''}',
                                   style: const TextStyle(fontSize: 12),
                                 ),
                                 if (suspension != null ||
@@ -1097,6 +1156,13 @@ class _DetalleUsuario extends StatelessWidget {
                   : 'Sin calificaciones',
             ),
             _fila('Reportes activos', '${usuario['reportesActivos'] ?? 0}'),
+            _fila('Proveedor', switch (usuario['estadoProveedor']) {
+              'aprobado' => 'Verificado ✓',
+              'pendiente' => 'Solicitud en revisión',
+              'rechazado' => 'Solicitud rechazada',
+              'revocado' => 'Verificación retirada',
+              _ => 'No lo ha solicitado',
+            }),
             _fila('Términos aceptados', _formatoFecha(
               (usuario['terminosAceptados'] is Map)
                   ? (usuario['terminosAceptados'] as Map)['fechaAceptacion']
@@ -1182,6 +1248,20 @@ class _DetalleUsuario extends StatelessWidget {
                       : 'Dar permiso de administrador',
                 ),
               ),
+              if (RepositorioAdmin.esProveedor(usuario)) ...[
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: ColoresApp.coral,
+                  ),
+                  onPressed: () => _hacer(
+                    context,
+                    (c) => acciones.revocarProveedor(c, uid, nombre),
+                  ),
+                  icon: const Icon(Icons.gpp_bad_outlined),
+                  label: const Text('Quitar verificación de proveedor'),
+                ),
+              ],
             ],
             const SizedBox(height: 10),
             TextButton.icon(
@@ -1713,6 +1793,12 @@ class _EstadoHistorial extends State<_Historial> {
         return Icons.task_alt;
       case 'reporte_descartado':
         return Icons.flag_outlined;
+      case 'proveedor_aprobado':
+        return Icons.verified;
+      case 'proveedor_rechazado':
+        return Icons.person_off_outlined;
+      case 'proveedor_revocado':
+        return Icons.gpp_bad_outlined;
       default:
         return Icons.history;
     }
@@ -1748,6 +1834,12 @@ class _EstadoHistorial extends State<_Historial> {
         return 'Resolvió un reporte$conMotivo';
       case 'reporte_descartado':
         return 'Descartó un reporte$conMotivo';
+      case 'proveedor_aprobado':
+        return 'Aprobó a $nombre como proveedor';
+      case 'proveedor_rechazado':
+        return 'Rechazó la solicitud de proveedor de $nombre$conMotivo';
+      case 'proveedor_revocado':
+        return 'Quitó la verificación de proveedor a $nombre$conMotivo';
       default:
         return '${a['accion'] ?? 'Acción'}';
     }
@@ -1825,6 +1917,632 @@ class _EstadoHistorial extends State<_Historial> {
           ),
         );
       },
+    );
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Verificación de proveedores (solicitudes para ser proveedor)
+// -----------------------------------------------------------------------------
+
+class _ListaVerificacion extends StatefulWidget {
+  const _ListaVerificacion({required this.repo});
+
+  final RepositorioAdmin repo;
+
+  @override
+  State<_ListaVerificacion> createState() => _EstadoListaVerificacion();
+}
+
+class _EstadoListaVerificacion extends State<_ListaVerificacion> {
+  static const _estados = {
+    'pendiente': 'Pendientes',
+    'aprobada': 'Aprobadas',
+    'rechazada': 'Rechazadas',
+    'revocada': 'Revocadas',
+  };
+
+  String _estado = 'pendiente';
+  late Future<List<Map<String, dynamic>>> _futuro = widget.repo
+      .solicitudesProveedor(estado: _estado);
+
+  void _recargar() {
+    setState(() {
+      _futuro = widget.repo.solicitudesProveedor(estado: _estado);
+    });
+  }
+
+  Future<void> _abrir(Map<String, dynamic> solicitud) async {
+    final cambio = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (_) => _PantallaRevisionProveedor(
+          repo: widget.repo,
+          uid: '${solicitud['uid']}',
+        ),
+      ),
+    );
+
+    if (cambio == true && mounted) _recargar();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final entrada in _estados.entries)
+                      ChoiceChip(
+                        label: Text(entrada.value),
+                        selected: _estado == entrada.key,
+                        selectedColor: ColoresApp.verdeMenta,
+                        onSelected: (_) {
+                          _estado = entrada.key;
+                          _recargar();
+                        },
+                      ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Actualizar',
+                onPressed: _recargar,
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: FutureBuilder<List<Map<String, dynamic>>>(
+            future: _futuro,
+            builder: (context, instantanea) {
+              if (instantanea.connectionState != ConnectionState.done) {
+                return const Center(child: CircularProgressIndicator());
+              }
+
+              if (instantanea.hasError) {
+                return _MensajeConReintento(
+                  mensaje: _mensajeError(instantanea.error!),
+                  alReintentar: _recargar,
+                );
+              }
+
+              final lista = instantanea.data ?? [];
+
+              if (lista.isEmpty) {
+                return Center(
+                  child: Text(
+                    _estado == 'pendiente'
+                        ? 'No hay solicitudes de proveedor por revisar.'
+                        : 'No hay solicitudes ${_estados[_estado]!.toLowerCase()}.',
+                    textAlign: TextAlign.center,
+                  ),
+                );
+              }
+
+              return RefreshIndicator(
+                onRefresh: () async => _recargar(),
+                child: ListView.separated(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+                  itemCount: lista.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 10),
+                  itemBuilder: (context, i) {
+                    final s = lista[i];
+                    final categorias = s['categorias'] is List
+                        ? (s['categorias'] as List).join(', ')
+                        : '';
+
+                    return InkWell(
+                      borderRadius: BorderRadius.circular(24),
+                      onTap: () => _abrir(s),
+                      child: TarjetaHelpi(
+                        child: Row(
+                          children: [
+                            const CircleAvatar(
+                              backgroundColor: ColoresApp.verdeMenta,
+                              child: Icon(
+                                Icons.badge_outlined,
+                                color: ColoresApp.verdeAzulado,
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '${s['nombre'] ?? 'Sin nombre'}',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                      color: ColoresApp.azulMarino,
+                                    ),
+                                  ),
+                                  Text('${s['correo'] ?? ''}'),
+                                  Text(
+                                    '$categorias · ${s['ciudad'] ?? ''}',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                  Text(
+                                    'Enviada: ${_formatoFecha(s['enviada'])}',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                  if ((s['motivoRechazo'] ?? '')
+                                      .toString()
+                                      .isNotEmpty)
+                                    Text(
+                                      'Motivo: ${s['motivoRechazo']}',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontStyle: FontStyle.italic,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            const Icon(Icons.chevron_right),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Motivos frecuentes para rechazar una solicitud de proveedor.
+const _motivosRechazoProveedor = [
+  'La foto de la cédula está borrosa o no se lee.',
+  'Los datos no coinciden con la cédula.',
+  'La cédula no es válida o está vencida.',
+  'Falta información sobre los servicios que ofrece.',
+  'La selfie no coincide con la foto de la cédula.',
+];
+
+class _PantallaRevisionProveedor extends StatefulWidget {
+  const _PantallaRevisionProveedor({required this.repo, required this.uid});
+
+  final RepositorioAdmin repo;
+  final String uid;
+
+  @override
+  State<_PantallaRevisionProveedor> createState() =>
+      _EstadoPantallaRevisionProveedor();
+}
+
+class _EstadoPantallaRevisionProveedor
+    extends State<_PantallaRevisionProveedor> {
+  late Future<Map<String, dynamic>> _futuro = widget.repo
+      .detalleSolicitudProveedor(widget.uid);
+
+  bool _procesando = false;
+
+  void _recargar() {
+    setState(() {
+      _futuro = widget.repo.detalleSolicitudProveedor(widget.uid);
+    });
+  }
+
+  Future<void> _aprobar(String nombre) async {
+    final ok = await _confirmar(
+      context,
+      titulo: 'Aprobar a $nombre',
+      mensaje:
+          '¿Revisaste que los datos y las fotos de la cédula sean correctos? '
+          'Podrá cambiar su rol a Prestador y aceptar servicios.',
+      accion: 'Aprobar',
+    );
+    if (!ok || !mounted) return;
+
+    await _decidir(
+      () => widget.repo.revisarSolicitudProveedor(widget.uid, aprobar: true),
+      '$nombre ahora es proveedor verificado.',
+    );
+  }
+
+  Future<void> _rechazar(String nombre) async {
+    final motivo = await _pedirMotivoRechazo(nombre);
+    if (motivo == null || !mounted) return;
+
+    await _decidir(
+      () => widget.repo.revisarSolicitudProveedor(
+        widget.uid,
+        aprobar: false,
+        motivo: motivo,
+      ),
+      'Solicitud de $nombre rechazada.',
+    );
+  }
+
+  Future<void> _decidir(Future<void> Function() accion, String exito) async {
+    setState(() => _procesando = true);
+
+    try {
+      await accion();
+      if (!mounted) return;
+      aviso(context, exito);
+      Navigator.of(context).pop(true);
+    } catch (error) {
+      if (mounted) aviso(context, _mensajeError(error));
+    } finally {
+      if (mounted) setState(() => _procesando = false);
+    }
+  }
+
+  /// Lista de motivos para elegir, o uno escrito a mano.
+  Future<String?> _pedirMotivoRechazo(String nombre) {
+    final controlador = TextEditingController();
+    int? seleccion; // índice en la lista; -1 = otro
+
+    return showDialog<String>(
+      context: context,
+      builder: (dialogo) => StatefulBuilder(
+        builder: (dialogo, actualizar) {
+          final otro = seleccion == -1;
+          final motivo = seleccion == null
+              ? ''
+              : otro
+              ? controlador.text.trim()
+              : _motivosRechazoProveedor[seleccion!];
+
+          return AlertDialog(
+            title: Text('Rechazar a $nombre'),
+            content: SizedBox(
+              width: 460,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'El usuario verá el motivo y podrá enviar la solicitud '
+                      'de nuevo. Las fotos de la cédula se borrarán.',
+                      style: TextStyle(fontSize: 13),
+                    ),
+                    const SizedBox(height: 12),
+                    for (var i = 0; i < _motivosRechazoProveedor.length; i++)
+                      ListTile(
+                        dense: true,
+                        selected: seleccion == i,
+                        selectedColor: ColoresApp.coral,
+                        leading: Icon(
+                          seleccion == i
+                              ? Icons.radio_button_checked
+                              : Icons.radio_button_off,
+                        ),
+                        title: Text(_motivosRechazoProveedor[i]),
+                        onTap: () => actualizar(() => seleccion = i),
+                      ),
+                    ListTile(
+                      dense: true,
+                      selected: otro,
+                      selectedColor: ColoresApp.coral,
+                      leading: Icon(
+                        otro
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_off,
+                      ),
+                      title: const Text('Otro motivo (escribir)'),
+                      onTap: () => actualizar(() => seleccion = -1),
+                    ),
+                    if (otro)
+                      TextField(
+                        controller: controlador,
+                        autofocus: true,
+                        maxLength: 300,
+                        minLines: 2,
+                        maxLines: 4,
+                        decoration: const InputDecoration(
+                          labelText: 'Escribe el motivo',
+                        ),
+                        onChanged: (_) => actualizar(() {}),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogo),
+                child: const Text('Volver'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: ColoresApp.coral,
+                ),
+                onPressed: motivo.length >= 5
+                    ? () => Navigator.pop(dialogo, motivo)
+                    : null,
+                child: const Text('Rechazar'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  void _verFoto(String titulo, Uint8List bytes) {
+    showDialog<void>(
+      context: context,
+      builder: (dialogo) => Dialog(
+        insetPadding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text(titulo),
+              trailing: IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () => Navigator.pop(dialogo),
+              ),
+            ),
+            Flexible(
+              child: InteractiveViewer(
+                maxScale: 5,
+                child: Image.memory(bytes),
+              ),
+            ),
+            const Padding(
+              padding: EdgeInsets.all(8),
+              child: Text(
+                'Usa la rueda del mouse o dos dedos para hacer zoom.',
+                style: TextStyle(fontSize: 12),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static Uint8List? _decodificar(Object? documento) {
+    if (documento is! Map || documento['imagenBase64'] is! String) return null;
+
+    try {
+      return base64Decode(documento['imagenBase64'] as String);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Widget _foto(String titulo, Object? documento) {
+    final bytes = _decodificar(documento);
+
+    return SizedBox(
+      width: 260,
+      child: TarjetaHelpi(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(titulo, style: const TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 8),
+            if (bytes == null)
+              const SizedBox(
+                height: 140,
+                child: Center(child: Text('No la subió')),
+              )
+            else
+              InkWell(
+                onTap: () => _verFoto(titulo, bytes),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Image.memory(
+                    bytes,
+                    height: 160,
+                    width: double.infinity,
+                    fit: BoxFit.cover,
+                  ),
+                ),
+              ),
+            if (bytes != null)
+              const Padding(
+                padding: EdgeInsets.only(top: 6),
+                child: Text(
+                  'Toca para ampliar',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _fila(String etiqueta, String valor) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 150,
+            child: Text(
+              etiqueta,
+              style: const TextStyle(
+                fontWeight: FontWeight.w600,
+                color: ColoresApp.grisOscuro,
+              ),
+            ),
+          ),
+          Expanded(child: SelectableText(valor)),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Revisar solicitud de proveedor')),
+      body: FondoHelpi(
+        child: SafeArea(
+          child: FutureBuilder<Map<String, dynamic>>(
+            future: _futuro,
+            builder: (context, instantanea) {
+              if (instantanea.connectionState != ConnectionState.done) {
+                return const Center(child: CircularProgressIndicator());
+              }
+
+              if (instantanea.hasError) {
+                return _MensajeConReintento(
+                  mensaje: _mensajeError(instantanea.error!),
+                  alReintentar: _recargar,
+                );
+              }
+
+              final s = instantanea.data!;
+              final nombre = '${s['nombre'] ?? 'Sin nombre'}';
+              final pendiente = s['estado'] == 'pendiente';
+              final documentos = s['documentos'] is Map
+                  ? Map<String, dynamic>.from(s['documentos'] as Map)
+                  : <String, dynamic>{};
+              final categorias = s['categorias'] is List
+                  ? (s['categorias'] as List).join(', ')
+                  : '';
+
+              return Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 900),
+                  child: ListView(
+                    padding: const EdgeInsets.all(20),
+                    children: [
+                      TarjetaHelpi(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              nombre,
+                              style: const TextStyle(
+                                fontSize: 22,
+                                fontWeight: FontWeight.w800,
+                                color: ColoresApp.azulMarino,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: _Insignia(
+                                '${s['estado'] ?? ''}'.toUpperCase(),
+                                color: pendiente
+                                    ? Colors.orange.shade800
+                                    : s['estado'] == 'aprobada'
+                                    ? Colors.green.shade700
+                                    : ColoresApp.coral,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            _fila('Cédula', '${s['cedula'] ?? ''}'),
+                            _fila('Correo', '${s['correo'] ?? ''}'),
+                            _fila('Teléfono', '${s['telefono'] ?? ''}'),
+                            _fila(
+                              'Ubicación',
+                              '${s['ciudad'] ?? ''} · ${s['sector'] ?? ''}',
+                            ),
+                            _fila('Categorías', categorias),
+                            _fila(
+                              'Experiencia',
+                              '${s['experienciaAnios'] ?? 0} año(s)',
+                            ),
+                            _fila('Servicios', '${s['descripcion'] ?? ''}'),
+                            _fila(
+                              'Disponibilidad',
+                              '${s['disponibilidad'] ?? ''}',
+                            ),
+                            _fila('Enviada', _formatoFecha(s['enviada'])),
+                            if (!pendiente) ...[
+                              _fila(
+                                'Revisada',
+                                _formatoFecha(s['revisadaEn']),
+                              ),
+                              if ((s['motivoRechazo'] ?? '')
+                                  .toString()
+                                  .isNotEmpty)
+                                _fila('Motivo', '${s['motivoRechazo']}'),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      const Text(
+                        'Fotos de identificación',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: ColoresApp.verdeAzulado,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 12,
+                        runSpacing: 12,
+                        children: [
+                          _foto(
+                            'Cédula (frente)',
+                            documentos['cedula_frente'],
+                          ),
+                          _foto(
+                            'Cédula (reverso)',
+                            documentos['cedula_reverso'],
+                          ),
+                          _foto(
+                            'Selfie con la cédula',
+                            documentos['selfie'],
+                          ),
+                        ],
+                      ),
+                      if (pendiente) ...[
+                        const SizedBox(height: 24),
+                        const Text(
+                          'Revisa que el nombre y la foto de la cédula coincidan '
+                          'con los datos del usuario antes de aprobar.',
+                          style: TextStyle(fontSize: 13),
+                        ),
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 12,
+                          runSpacing: 12,
+                          alignment: WrapAlignment.end,
+                          children: [
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: ColoresApp.coral,
+                              ),
+                              onPressed: _procesando
+                                  ? null
+                                  : () => _rechazar(nombre),
+                              icon: const Icon(Icons.close),
+                              label: const Text('Rechazar'),
+                            ),
+                            FilledButton.icon(
+                              onPressed: _procesando
+                                  ? null
+                                  : () => _aprobar(nombre),
+                              icon: const Icon(Icons.verified),
+                              label: const Text('Aprobar proveedor'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
     );
   }
 }

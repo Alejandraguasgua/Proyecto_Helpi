@@ -1,12 +1,14 @@
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../nucleo/componentes/componentes_helpi.dart';
 import '../../../nucleo/tema/colores_app.dart';
+import '../../bienvenida/presentacion/pantalla_bienvenida.dart';
 import 'pantalla_personalizar.dart';
 
 class PantallaDatos extends StatefulWidget {
-  const PantallaDatos({super.key, required this.rol});
+  const PantallaDatos({super.key, this.rol = 'solicitante'});
 
   final String rol;
 
@@ -150,7 +152,27 @@ class _EstadoPantallaDatos extends State<PantallaDatos> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Crea tu perfil')),
+      appBar: AppBar(
+        title: const Text('Crea tu perfil'),
+        actions: [
+          // Ya no hay pantalla de roles antes: permite salir si se equivocó de cuenta.
+          if (!Navigator.of(context).canPop())
+            TextButton.icon(
+              onPressed: () async {
+                final navegador = Navigator.of(context);
+                await FirebaseAuth.instance.signOut();
+                navegador.pushAndRemoveUntil(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const PantallaBienvenida(),
+                  ),
+                  (_) => false,
+                );
+              },
+              icon: const Icon(Icons.logout, size: 18),
+              label: const Text('Salir'),
+            ),
+        ],
+      ),
       body: FondoHelpi(
         child: SafeArea(
           child: SingleChildScrollView(
@@ -324,7 +346,9 @@ class _EstadoPantallaDatos extends State<PantallaDatos> {
                               child: Text(
                                 _esPrestador
                                     ? 'Rol seleccionado: Quiero ayudar'
-                                    : 'Rol seleccionado: Necesito ayuda',
+                                    : 'Te registras como solicitante. Si quieres '
+                                          'ofrecer tus servicios, podrás pedir ser '
+                                          'proveedor desde Mi perfil.',
                               ),
                             ),
                           ],
