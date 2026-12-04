@@ -11,6 +11,7 @@ require('dotenv').config();
 
 const { initializeApp, applicationDefault } = require('firebase-admin/app');
 const { getAuth } = require('firebase-admin/auth');
+const { getFirestore } = require('firebase-admin/firestore');
 
 const correo = process.argv[2];
 const quitar = process.argv.includes('--quitar');
@@ -38,6 +39,13 @@ initializeApp({
 
   await auth.setCustomUserClaims(usuario.uid, claims);
   await auth.revokeRefreshTokens(usuario.uid);
+
+  // Marca visible en el perfil (insignia ADMIN en el panel). El permiso real
+  // es la claim del token.
+  const perfil = getFirestore().doc(`usuarios/${usuario.uid}`);
+  if ((await perfil.get()).exists) {
+    await perfil.update({ esAdmin: !quitar });
+  }
 
   console.log(
     quitar

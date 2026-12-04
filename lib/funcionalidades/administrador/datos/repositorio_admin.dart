@@ -74,6 +74,18 @@ class RepositorioAdmin {
     );
   }
 
+  /// Elimina al usuario y todo lo relacionado: perfil, solicitudes publicadas,
+  /// notificaciones, reportes, fotos de cédula, permisos y su cuenta de acceso.
+  Future<Map<String, dynamic>> eliminarUsuario(String uid, {String? motivo}) {
+    return _api.enviar(
+      'DELETE',
+      '/admin/usuarios/${Uri.encodeComponent(uid)}',
+      datos: {
+        if (motivo != null && motivo.trim().isNotEmpty) 'motivo': motivo.trim(),
+      },
+    );
+  }
+
   /// Envía una alerta: le llega en Notificaciones y le aparece en una
   /// ventana flotante la próxima vez que abra la app.
   Future<void> enviarAviso(String uid, String mensaje, {String? titulo}) async {

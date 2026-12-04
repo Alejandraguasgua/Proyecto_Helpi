@@ -81,8 +81,9 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
   String get _estadoProveedor =>
       (_perfil['estadoProveedor'] ?? '').toString();
 
-  /// Solo un proveedor aprobado por el administrador puede usar el rol Prestador.
-  bool get _proveedorAprobado => _estadoProveedor == 'aprobado';
+  /// Puede usar el rol Prestador: proveedor aprobado por un administrador,
+  /// o un administrador (tiene acceso a todo sin verificarse).
+  bool get _proveedorAprobado => _estadoProveedor == 'aprobado' || _esAdmin;
 
   String get _nombre {
     return (_perfil['nombre'] ?? '').toString().trim();
@@ -359,7 +360,20 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
     final String texto;
     final String? accion;
 
-    switch (_estadoProveedor) {
+    // Un administrador ya puede usar el rol Prestador sin verificarse.
+    final estado = _esAdmin && _estadoProveedor != 'aprobado'
+        ? 'admin'
+        : _estadoProveedor;
+
+    switch (estado) {
+      case 'admin':
+        icono = Icons.admin_panel_settings_outlined;
+        color = ColoresApp.verdeAzulado;
+        titulo = 'Acceso de administrador';
+        texto =
+            'Como administrador puedes usar el rol Prestador sin '
+            'verificar tu cédula.';
+        accion = null;
       case 'aprobado':
         icono = Icons.verified;
         color = Colors.green.shade700;

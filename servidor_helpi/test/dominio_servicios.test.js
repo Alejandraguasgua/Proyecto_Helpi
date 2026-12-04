@@ -2453,3 +2453,168 @@ test('Proveedor: el administrador puede quitar la verificación', async () => {
     (e) => e instanceof ErrorHelpi && e.estado === 409,
   );
 });
+
+
+test('Administrador: puede usar el rol de prestador sin estar verificado', async () => {
+  const { almacen, servicio, solicitudId, uidPrestador, uidSolicitante } =
+    crearEscenarioBase();
+
+  // Sin claim de admin y sin verificación: no puede.
+  await assert.rejects(
+    servicio.actualizarPerfil(uidSolicitante, { rol: 'prestador' }),
+    (e) => e instanceof ErrorHelpi && e.estado === 403,
+  );
+
+  // Con claim de admin: sí puede cambiarse a prestador.
+  await servicio.actualizarPerfil(
+    uidSolicitante,
+    { rol: 'prestador' },
+    { esAdmin: true },
+  );
+  assert.equal((await almacen.get(`usuarios/${uidSolicitante}`)).rol, 'prestador');
+
+  // Un prestador sin verificar que es admin puede aceptar solicitudes.
+  const prestador = await almacen.get(`usuarios/${uidPrestador}`);
+  almacen.datos.set(`usuarios/${uidPrestador}`, {
+    ...prestador,
+    estadoProveedor: null,
+  });
+
+  await assert.rejects(
+    servicio.cambiarEstado(uidPrestador, solicitudId, 'aceptar'),
+    (e) => e instanceof ErrorHelpi && e.estado === 403,
+  );
+
+  const aceptada = await servicio.cambiarEstado(
+    uidPrestador,
+    solicitudId,
+    'aceptar',
+    '',
+    { esAdmin: true },
+  );
+  assert.equal(aceptada.estado, 'Aceptada');
+});
+
+// -----------------------------------------------------------------------------
+// Eliminación de usuarios en cascada
+// -----------------------------------------------------------------------------
+
+test('Eliminar usuario: borra y desvincula todo lo relacionado', async () => {
+  const { almacen, servicio, solicitudId, uidSolicitante, uidPrestador, uidTercero } =
+    crearEscenarioBase();
+  const admin = { uid: 'admin_1', correo: 'admin@helpi.ec' };
+  const datos = almacen.datos;
+
+  // La solicitud base (Publicada) es del solicitante -> se borra.
+  // Una aceptada del solicitante con prestador -> se cancela y avisa al prestador.
+  datos.set('solicitudes/activa_sol', {
+    id: 'activa_sol', titulo: 'Pintar sala', estado: 'Aceptada',
+    solicitanteUid: uidSolicitante, prestadorUid: uidPrestador, version: 2,
+  });
+  // Una completada del solicitante -> se conserva para el historial del prestador.
+  datos.set('solicitudes/vieja_sol', {
+    id: 'vieja_sol', titulo: 'Clases', estado: 'Completada',
+    solicitanteUid: uidSolicitante, prestadorUid: uidPrestador, version: 3,
+  });
+  // El solicitante también atendía un servicio de otro como prestador -> vuelve a Publicada.
+  datos.set('solicitudes/atiende', {
+    id: 'atiende', titulo: 'Mudanza', estado: 'En Proceso',
+    solicitanteUid: uidTercero, prestadorUid: uidSolicitante, version: 4,
+    finalizacionSolicitada: true,
+  });
+  // Reseñas: una que escribió (se anonimiza) y una que recibió (se borra).
+  datos.set('calificaciones/vieja_sol_s', {
+    id: 'vieja_sol_s', solicitudId: 'vieja_sol', autorUid: uidSolicitante,
+    autorNombre: 'Ana Solicitante', destinoUid: uidPrestador, estrellas: 5,
+  });
+  datos.set('calificaciones/vieja_sol_p', {
+    id: 'vieja_sol_p', solicitudId: 'vieja_sol', autorUid: uidPrestador,
+    destinoUid: uidSolicitante, estrellas: 4,
+  });
+  // Un reporte abierto que hizo: se descuenta al reportado.
+  datos.set(`reportes/${uidSolicitante}_${uidTercero}`, {
+    autorUid: uidSolicitante, destinoUid: uidTercero, motivo: 'x', estado: 'abierto',
+  });
+  const tercero = datos.get(`usuarios/${uidTercero}`);
+  datos.set(`usuarios/${uidTercero}`, { ...tercero, reportesActivos: 1 });
+  // Otros datos sueltos.
+  datos.set('notificaciones/n1', { id: 'n1', uid: uidSolicitante });
+  datos.set('dispositivos/d1', { uid: uidSolicitante, token: 't' });
+  datos.set(`bloqueos/${uidTercero}_${uidSolicitante}`, { uid: uidTercero, destino: uidSolicitante });
+  datos.set(`ocultas/${uidSolicitante}_x`, { uid: uidSolicitante, solicitudId: 'x' });
+  datos.set('aceptaciones_terminos/a1', { id: 'a1', uid: uidSolicitante });
+  datos.set(`solicitudes_proveedor/${uidSolicitante}`, { uid: uidSolicitante, estado: 'pendiente' });
+  datos.set(`documentos_proveedor/${uidSolicitante}_cedula_frente`, { uid: uidSolicitante });
+
+  let authBorrada = null;
+  const resultado = await servicio.eliminarUsuarioAdmin(
+    admin,
+    uidSolicitante,
+    { motivo: 'Cuenta falsa' },
+    { eliminarUsuarioAuth: async (uid) => { authBorrada = uid; return true; } },
+  );
+
+  assert.equal(authBorrada, uidSolicitante);
+  assert.equal(resultado.cuentaEliminada, true);
+
+  // Perfil y datos personales.
+  assert.equal(await almacen.get(`usuarios/${uidSolicitante}`), null);
+  for (const ruta of [
+    'notificaciones/n1', 'dispositivos/d1', `bloqueos/${uidTercero}_${uidSolicitante}`,
+    `ocultas/${uidSolicitante}_x`, 'aceptaciones_terminos/a1',
+    `solicitudes_proveedor/${uidSolicitante}`,
+    `documentos_proveedor/${uidSolicitante}_cedula_frente`,
+    `reportes/${uidSolicitante}_${uidTercero}`,
+  ]) {
+    assert.equal(await almacen.get(ruta), null, ruta);
+  }
+
+  // Solicitudes.
+  assert.equal(await almacen.get(`solicitudes/${solicitudId}`), null);
+  const cancelada = await almacen.get('solicitudes/activa_sol');
+  assert.equal(cancelada.estado, 'Cancelada');
+  assert.equal((await almacen.get('solicitudes/vieja_sol')).solicitanteEliminado, true);
+  const republicada = await almacen.get('solicitudes/atiende');
+  assert.equal(republicada.estado, 'Publicada');
+  assert.equal(republicada.prestadorUid, null);
+
+  // Reseñas.
+  assert.equal(
+    (await almacen.get('calificaciones/vieja_sol_s')).autorNombre,
+    'Usuario eliminado',
+  );
+  assert.equal(await almacen.get('calificaciones/vieja_sol_p'), null);
+
+  // El reportado recupera su contador.
+  assert.equal((await almacen.get(`usuarios/${uidTercero}`)).reportesActivos, 0);
+
+  // Avisos a las contrapartes.
+  const avisos = documentosDe(almacen, 'notificaciones');
+  assert.ok(avisos.some((n) => n.uid === uidPrestador && n.solicitudId === 'activa_sol'));
+  assert.ok(avisos.some((n) => n.uid === uidTercero && n.solicitudId === 'atiende'));
+
+  // Queda en el historial del panel.
+  const historial = documentosDe(almacen, 'acciones_admin');
+  assert.equal(historial.at(-1).accion, 'usuario_eliminado');
+
+  // No se puede eliminar a uno mismo.
+  await assert.rejects(
+    servicio.eliminarUsuarioAdmin(admin, admin.uid),
+    (e) => e instanceof ErrorHelpi && e.estado === 409,
+  );
+});
+
+test('Eliminar usuario: limpia datos sueltos aunque el perfil ya no exista', async () => {
+  const { almacen, servicio } = crearEscenarioBase();
+
+  almacen.datos.set('notificaciones/huerfana', { id: 'huerfana', uid: 'borrado_a_mano' });
+  almacen.datos.set('solicitudes/huerfana', {
+    id: 'huerfana', estado: 'Publicada', solicitanteUid: 'borrado_a_mano',
+  });
+
+  const resumen = await servicio.limpiarDatosDeUsuario('borrado_a_mano');
+
+  assert.equal(resumen.solicitudesBorradas, 1);
+  assert.equal(await almacen.get('notificaciones/huerfana'), null);
+  assert.equal(await almacen.get('solicitudes/huerfana'), null);
+});

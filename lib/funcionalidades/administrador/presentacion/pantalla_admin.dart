@@ -687,6 +687,35 @@ class _AccionesUsuario {
     );
   }
 
+  Future<bool> eliminarUsuario(
+    BuildContext context,
+    String uid,
+    String nombre,
+  ) async {
+    final motivo = await _pedirTexto(
+      context,
+      titulo: 'Eliminar a $nombre definitivamente',
+      descripcion:
+          'Se borrará su perfil, sus solicitudes publicadas, notificaciones, '
+          'reportes, fotos de cédula, permisos de administrador y su cuenta '
+          'de inicio de sesión.\n\n'
+          'Sus servicios en curso se cancelarán o volverán a publicarse, y se '
+          'avisará a las otras personas. Las reseñas que escribió quedarán '
+          'como "Usuario eliminado".\n\n'
+          'Esta acción NO se puede deshacer.',
+      etiqueta: 'Motivo (opcional)',
+      accion: 'Eliminar definitivamente',
+      peligrosa: true,
+    );
+    if (motivo == null || !context.mounted) return false;
+
+    return _ejecutar(
+      context,
+      () => repo.eliminarUsuario(uid, motivo: motivo),
+      '$nombre y todos sus datos fueron eliminados.',
+    );
+  }
+
   Future<bool> revocarProveedor(
     BuildContext context,
     String uid,
@@ -1262,6 +1291,18 @@ class _DetalleUsuario extends StatelessWidget {
                   label: const Text('Quitar verificación de proveedor'),
                 ),
               ],
+              const SizedBox(height: 10),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFFB3261E),
+                ),
+                onPressed: () => _hacer(
+                  context,
+                  (c) => acciones.eliminarUsuario(c, uid, nombre),
+                ),
+                icon: const Icon(Icons.delete_forever),
+                label: const Text('Eliminar usuario y todos sus datos'),
+              ),
             ],
             const SizedBox(height: 10),
             TextButton.icon(
@@ -1799,6 +1840,8 @@ class _EstadoHistorial extends State<_Historial> {
         return Icons.person_off_outlined;
       case 'proveedor_revocado':
         return Icons.gpp_bad_outlined;
+      case 'usuario_eliminado':
+        return Icons.person_remove_outlined;
       default:
         return Icons.history;
     }
@@ -1840,6 +1883,8 @@ class _EstadoHistorial extends State<_Historial> {
         return 'Rechazó la solicitud de proveedor de $nombre$conMotivo';
       case 'proveedor_revocado':
         return 'Quitó la verificación de proveedor a $nombre$conMotivo';
+      case 'usuario_eliminado':
+        return 'Eliminó al usuario $nombre y todos sus datos$conMotivo';
       default:
         return '${a['accion'] ?? 'Acción'}';
     }

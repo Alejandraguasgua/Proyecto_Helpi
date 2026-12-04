@@ -298,6 +298,8 @@ function crearAplicacion({ almacen, auth, db }) {
     datos: await servicio.actualizarPerfil(
       solicitud.usuario.uid,
       solicitud.body,
+      // Los administradores pueden usar el rol de prestador sin verificarse.
+      { esAdmin: solicitud.usuario.admin === true },
     ),
   }));
 
@@ -445,6 +447,7 @@ function crearAplicacion({ almacen, auth, db }) {
           identificador(solicitud),
           accion,
           solicitud.body.motivo,
+          { esAdmin: solicitud.usuario.admin === true },
         ),
     );
   }
@@ -742,6 +745,32 @@ function crearAplicacion({ almacen, auth, db }) {
       return solicitud.body.suspendido
         ? servicio.suspenderUsuarioAdmin(admin, uid, solicitud.body)
         : servicio.reactivarUsuarioAdmin(admin, uid);
+    },
+  );
+
+  // Elimina al usuario y TODO lo relacionado (también su cuenta de acceso).
+  registrarRuta(
+    'delete',
+    '/admin/usuarios/:id',
+    async (solicitud) => {
+      const admin = verificarAdministrador(solicitud);
+
+      return servicio.eliminarUsuarioAdmin(
+        admin,
+        identificador(solicitud),
+        solicitud.body || {},
+        {
+          eliminarUsuarioAuth: async (uid) => {
+            try {
+              await auth.deleteUser(uid);
+              return true;
+            } catch (error) {
+              if (error?.code === 'auth/user-not-found') return false;
+              throw error;
+            }
+          },
+        },
+      );
     },
   );
 

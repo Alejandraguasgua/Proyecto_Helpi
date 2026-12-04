@@ -135,6 +135,15 @@ function esProveedorAprobado(perfil) {
   return perfil?.estadoProveedor === 'aprobado';
 }
 
+/**
+ * Puede usar el rol de prestador: proveedor aprobado o administrador.
+ * `esAdmin` viene del token (claim `admin`), no del documento del usuario,
+ * para que nadie pueda dárselo escribiendo en su propio perfil.
+ */
+function puedeSerPrestador(perfil, esAdmin = false) {
+  return esAdmin === true || esProveedorAprobado(perfil);
+}
+
 /** Valida una cédula ecuatoriana (10 dígitos, provincia y dígito verificador). */
 function cedulaEcuatorianaValida(cedula) {
   if (!/^[0-9]{10}$/.test(cedula)) return false;
@@ -334,7 +343,7 @@ class ServicioHelpi {
     return perfil;
   }
 
-  async actualizarPerfil(uid, datos = {}) {
+  async actualizarPerfil(uid, datos = {}, { esAdmin = false } = {}) {
     exigir(
       datos && typeof datos === 'object',
       'Faltan los datos del perfil.',
@@ -362,7 +371,8 @@ class ServicioHelpi {
           400,
         );
         exigir(
-          datos.rol !== 'prestador' || esProveedorAprobado(usuarioExistente),
+          datos.rol !== 'prestador' ||
+            puedeSerPrestador(usuarioExistente, esAdmin),
           'Para ser prestador primero envía tu solicitud de proveedor y espera la aprobación del administrador.',
           403,
         );
@@ -1045,6 +1055,7 @@ class ServicioHelpi {
     identificador,
     accion,
     motivo = '',
+    { esAdmin = false } = {},
   ) {
     const perfil = await this.perfil(uid);
 
@@ -1079,7 +1090,7 @@ class ServicioHelpi {
 
       if (accion === 'aceptar') {
         exigir(
-          esProveedorAprobado(perfil),
+          puedeSerPrestador(perfil, esAdmin),
           'Tu cuenta de proveedor todavía no está aprobada por un administrador.',
           403,
         );
@@ -1851,7 +1862,10 @@ class ServicioHelpi {
       await this.almacen.delete(`usuarios/${uid}`);
     }
 
-    // 4. Elimina la cuenta en Firebase Authentication usando el UID del token validado
+    // 4. Limpia el resto de datos relacionados (reportes, bloqueos, fotos de cédula, etc.)
+    await this.limpiarDatosDeUsuario(uid);
+
+    // 5. Elimina la cuenta en Firebase Authentication usando el UID del token validado
     if (typeof eliminarUsuarioAuth === 'function') {
       await eliminarUsuarioAuth(uid);
     }
@@ -1935,7 +1949,7 @@ class ServicioHelpi {
         (u) =>
           u.id !== solicitud.solicitanteUid &&
           u.rol === 'prestador' &&
-          esProveedorAprobado(u) &&
+          (esProveedorAprobado(u) || u.esAdmin === true) &&
           !estaSuspendido(u, this.reloj()) &&
           (!Array.isArray(u.categorias) ||
             u.categorias.length === 0 ||
@@ -2246,6 +2260,49 @@ class ServicioHelpi {
         ? null
         : texto(datos.motivo, 'Motivo', 3, 300);
 
+    const { calificaciones } = await this.borrarSolicitudCompleta(identificador);
+
+    // 4. Avisa a los participantes que la solicitud ya no existe.
+    const titulo = solicitud.titulo || 'una solicitud';
+    const participantes = [
+      ...new Set(
+        [solicitud.solicitanteUid, solicitud.prestadorUid].filter(Boolean),
+      ),
+    ];
+
+    for (const uid of participantes) {
+      const aviso = this.crearAvisoAdmin(
+        uid,
+        'Solicitud eliminada',
+        `Un administrador eliminó "${titulo}".` +
+          (motivo ? ` Motivo: ${motivo}` : ''),
+      );
+      await this.almacen.set(aviso.ruta, aviso.datos);
+    }
+
+    await this.registrarAccionAdmin(
+      admin,
+      'solicitud_eliminada',
+      'solicitud',
+      identificador,
+      {
+        titulo: solicitud.titulo ?? null,
+        estado: solicitud.estado ?? null,
+        motivo,
+        calificacionesEliminadas: calificaciones.length,
+      },
+    );
+
+    return { correcto: true };
+  }
+
+
+  /**
+   * Borra una solicitud de la base de datos con todo lo que depende de ella:
+   * calificaciones (descontándolas del promedio), notificaciones, registros
+   * de idempotencia y "ocultas".
+   */
+  async borrarSolicitudCompleta(identificador) {
     // 1. Calificaciones: se descuentan del promedio del usuario calificado.
     const calificaciones = await this.listarTodo(
       'calificaciones',
@@ -2287,7 +2344,11 @@ class ServicioHelpi {
     }
 
     // 2. Notificaciones y registros de idempotencia de la solicitud.
-    for (const coleccion of ['notificaciones', 'idempotencia_solicitudes']) {
+    for (const coleccion of [
+      'notificaciones',
+      'idempotencia_solicitudes',
+      'ocultas',
+    ]) {
       const documentos = await this.listarTodo(
         coleccion,
         'solicitudId',
@@ -2304,38 +2365,234 @@ class ServicioHelpi {
     // 3. La solicitud.
     await this.almacen.delete(`solicitudes/${identificador}`);
 
-    // 4. Avisa a los participantes que la solicitud ya no existe.
-    const titulo = solicitud.titulo || 'una solicitud';
-    const participantes = [
-      ...new Set(
-        [solicitud.solicitanteUid, solicitud.prestadorUid].filter(Boolean),
-      ),
-    ];
+    return { calificaciones };
+  }
 
-    for (const uid of participantes) {
-      const aviso = this.crearAvisoAdmin(
-        uid,
-        'Solicitud eliminada',
-        `Un administrador eliminó "${titulo}".` +
-          (motivo ? ` Motivo: ${motivo}` : ''),
-      );
-      await this.almacen.set(aviso.ruta, aviso.datos);
-    }
+  // ---------------------------------------------------------------------------
+  // Eliminación de usuarios en cascada
+  // ---------------------------------------------------------------------------
 
-    await this.registrarAccionAdmin(
-      admin,
-      'solicitud_eliminada',
-      'solicitud',
-      identificador,
-      {
-        titulo: solicitud.titulo ?? null,
-        estado: solicitud.estado ?? null,
-        motivo,
-        calificacionesEliminadas: calificaciones.length,
-      },
+  /**
+   * Borra o desvincula TODO lo relacionado con un usuario. Funciona aunque su
+   * documento en `usuarios` ya se haya borrado a mano (limpia lo que quedó).
+   *
+   * - Solicitudes que publicó: las Publicadas se borran; las Aceptadas o
+   *   En Proceso se cancelan (y se avisa al prestador); las terminadas se
+   *   conservan como historial del prestador.
+   * - Servicios que atendía como prestador: los activos vuelven a Publicada
+   *   (y se avisa al solicitante); los terminados se conservan.
+   * - Reseñas que escribió: quedan como "Usuario eliminado" para no alterar
+   *   el promedio de otros. Reseñas que recibió: se borran.
+   * - Notificaciones, dispositivos, bloqueos, ocultas, reportes, aceptaciones
+   *   de términos, idempotencia, solicitud de proveedor y fotos de cédula:
+   *   se borran. El historial del panel (`acciones_admin`) se conserva.
+   */
+  async limpiarDatosDeUsuario(uid) {
+    exigir(
+      typeof uid === 'string' && uid.trim().length > 0,
+      'Usuario no válido.',
     );
 
-    return { correcto: true };
+    const ahoraIso = this.reloj().toISOString();
+    const resumen = {
+      solicitudesBorradas: 0,
+      solicitudesCanceladas: 0,
+      serviciosRepublicados: 0,
+      calificacionesBorradas: 0,
+      calificacionesAnonimizadas: 0,
+      documentosBorrados: 0,
+    };
+
+    const borrarDe = async (coleccion, campo) => {
+      const documentos = await this.listarTodo(coleccion, campo, uid);
+      for (const documento of documentos) {
+        if (documento.id) {
+          await this.almacen.delete(`${coleccion}/${documento.id}`);
+          resumen.documentosBorrados += 1;
+        }
+      }
+      return documentos;
+    };
+
+    // 1. Solicitudes que publicó.
+    for (const solicitud of await this.listarTodo(
+      'solicitudes',
+      'solicitanteUid',
+      uid,
+    )) {
+      const id = solicitud.id;
+      if (!id) continue;
+
+      if (solicitud.estado === 'Publicada') {
+        await this.borrarSolicitudCompleta(id);
+        resumen.solicitudesBorradas += 1;
+      } else if (['Aceptada', 'En Proceso'].includes(solicitud.estado)) {
+        await this.almacen.set(`solicitudes/${id}`, {
+          ...solicitud,
+          estado: 'Cancelada',
+          motivoCancelacion: 'La cuenta del solicitante fue eliminada.',
+          solicitanteEliminado: true,
+          version: (solicitud.version ?? 1) + 1,
+          actualizada: ahoraIso,
+        });
+        resumen.solicitudesCanceladas += 1;
+
+        if (solicitud.prestadorUid && solicitud.prestadorUid !== uid) {
+          await this.notificar(
+            solicitud.prestadorUid,
+            'servicio_cancelado',
+            'Servicio cancelado',
+            `El servicio "${solicitud.titulo || 'Servicio'}" se canceló ` +
+              'porque la cuenta del solicitante fue eliminada.',
+            { solicitudId: id, servicioTitulo: solicitud.titulo ?? null },
+          );
+        }
+      } else {
+        await this.almacen.set(`solicitudes/${id}`, {
+          ...solicitud,
+          solicitanteEliminado: true,
+        });
+      }
+    }
+
+    // 2. Servicios que atendía como prestador.
+    for (const solicitud of await this.listarTodo(
+      'solicitudes',
+      'prestadorUid',
+      uid,
+    )) {
+      const id = solicitud.id;
+      if (!id) continue;
+
+      if (['Aceptada', 'En Proceso'].includes(solicitud.estado)) {
+        await this.almacen.set(`solicitudes/${id}`, {
+          ...solicitud,
+          estado: 'Publicada',
+          prestadorUid: null,
+          finalizacionSolicitada: false,
+          version: (solicitud.version ?? 1) + 1,
+          actualizada: ahoraIso,
+        });
+        resumen.serviciosRepublicados += 1;
+
+        if (solicitud.solicitanteUid && solicitud.solicitanteUid !== uid) {
+          await this.notificar(
+            solicitud.solicitanteUid,
+            'solicitud_republicada',
+            'Tu solicitud volvió a publicarse',
+            `El prestador de "${solicitud.titulo || 'tu servicio'}" ya no está ` +
+              'disponible. La solicitud se publicó otra vez para que otro ' +
+              'prestador pueda aceptarla.',
+            { solicitudId: id, servicioTitulo: solicitud.titulo ?? null },
+          );
+        }
+      } else {
+        await this.almacen.set(`solicitudes/${id}`, {
+          ...solicitud,
+          prestadorUid: null,
+          prestadorEliminado: true,
+        });
+      }
+    }
+
+    // 3. Reseñas recibidas: se borran.
+    for (const calificacion of await this.listarTodo(
+      'calificaciones',
+      'destinoUid',
+      uid,
+    )) {
+      if (calificacion.id) {
+        await this.almacen.delete(`calificaciones/${calificacion.id}`);
+        resumen.calificacionesBorradas += 1;
+      }
+    }
+
+    // 4. Reseñas escritas: quedan anónimas.
+    for (const calificacion of await this.listarTodo(
+      'calificaciones',
+      'autorUid',
+      uid,
+    )) {
+      if (calificacion.id) {
+        await this.almacen.set(`calificaciones/${calificacion.id}`, {
+          ...calificacion,
+          autorNombre: 'Usuario eliminado',
+        });
+        resumen.calificacionesAnonimizadas += 1;
+      }
+    }
+
+    // 5. Reportes que hizo: si seguían abiertos, se descuentan al reportado.
+    for (const reporte of await this.listarTodo('reportes', 'autorUid', uid)) {
+      if (reporte.estado === 'abierto' && reporte.destinoUid) {
+        await this.almacen.atomic(async (transaccion) => {
+          const destino = await transaccion.get(`usuarios/${reporte.destinoUid}`);
+          if (destino) {
+            transaccion.set(`usuarios/${reporte.destinoUid}`, {
+              ...destino,
+              reportesActivos: Math.max(0, (destino.reportesActivos ?? 0) - 1),
+            });
+          }
+        });
+      }
+      if (reporte.id) {
+        await this.almacen.delete(`reportes/${reporte.id}`);
+        resumen.documentosBorrados += 1;
+      }
+    }
+
+    // 6. Todo lo demás que lleva su uid.
+    await borrarDe('reportes', 'destinoUid');
+    await borrarDe('notificaciones', 'uid');
+    await borrarDe('dispositivos', 'uid');
+    await borrarDe('bloqueos', 'uid');
+    await borrarDe('bloqueos', 'destino');
+    await borrarDe('ocultas', 'uid');
+    await borrarDe('aceptaciones_terminos', 'uid');
+    await borrarDe('idempotencia_solicitudes', 'uid');
+
+    // 7. Solicitud de proveedor y fotos de la cédula.
+    await this.almacen.delete(`solicitudes_proveedor/${uid}`);
+    for (const tipo of TIPOS_DOCUMENTO_PROVEEDOR) {
+      await this.almacen.delete(`documentos_proveedor/${uid}_${tipo}`);
+    }
+
+    // 8. El perfil.
+    await this.almacen.delete(`usuarios/${uid}`);
+
+    return resumen;
+  }
+
+  /**
+   * El administrador elimina a un usuario por completo. `eliminarUsuarioAuth`
+   * borra además la cuenta de Firebase Authentication (y con ella el permiso
+   * de administrador y el inicio de sesión).
+   */
+  async eliminarUsuarioAdmin(admin, uid, datos = {}, { eliminarUsuarioAuth } = {}) {
+    exigir(uid !== admin.uid, 'No puedes eliminar tu propia cuenta desde el panel.', 409);
+
+    const motivo =
+      datos.motivo == null || String(datos.motivo).trim() === ''
+        ? null
+        : texto(datos.motivo, 'Motivo', 3, 300);
+
+    const perfil = await this.almacen.get(`usuarios/${uid}`);
+    const resumen = await this.limpiarDatosDeUsuario(uid);
+
+    let cuentaEliminada = false;
+    if (typeof eliminarUsuarioAuth === 'function') {
+      cuentaEliminada = await eliminarUsuarioAuth(uid);
+    }
+
+    await this.registrarAccionAdmin(admin, 'usuario_eliminado', 'usuario', uid, {
+      nombre: perfil?.nombre ?? null,
+      correo: perfil?.correo ?? null,
+      motivo,
+      ...resumen,
+      cuentaEliminada,
+    });
+
+    return { correcto: true, ...resumen, cuentaEliminada };
   }
 
   // ---------------------------------------------------------------------------
@@ -2700,6 +2957,7 @@ module.exports = {
   ServicioHelpi,
   estaSuspendido,
   esProveedorAprobado,
+  puedeSerPrestador,
   cedulaEcuatorianaValida,
   ErrorHelpi,
   exigir,

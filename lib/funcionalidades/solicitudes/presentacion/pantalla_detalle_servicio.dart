@@ -301,63 +301,129 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
     return resultado == true;
   }
 
-  Future<String?> _pedirMotivoCancelacion() {
-    final formulario = GlobalKey<FormState>();
+  /// Motivos frecuentes según quién cancela.
+  static const _motivosSolicitante = [
+    'Ya no necesito el servicio',
+    'Encontré a otra persona para hacerlo',
+    'El prestador no respondió o no llegó',
+    'Cambió el precio o las condiciones',
+    'Necesito cambiar la fecha u horario',
+    'Me equivoqué al publicar la solicitud',
+  ];
+
+  static const _motivosPrestador = [
+    'Tuve un imprevisto y no puedo asistir',
+    'El solicitante no responde',
+    'El trabajo es diferente a lo descrito',
+    'No tengo las herramientas o materiales',
+    'El lugar está fuera de mi zona',
+    'No me siento seguro con este servicio',
+  ];
+
+  /// Muestra la lista de motivos para elegir y un campo para explicar.
+  /// Devuelve el texto final del motivo, o null si se cancela el diálogo.
+  Future<String?> _pedirMotivoCancelacion({required bool soySolicitante}) {
+    final motivos = soySolicitante ? _motivosSolicitante : _motivosPrestador;
     final controlador = TextEditingController();
+    int? seleccion; // índice en `motivos`; -1 = otro motivo
 
     return showDialog<String>(
       context: context,
-      builder: (dialogo) => AlertDialog(
-        title: const Text('Cancelar servicio'),
-        content: Form(
-          key: formulario,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'Indica el motivo de cancelación para informar a tu contraparte:',
-                style: TextStyle(fontSize: 13, color: ColoresApp.grisOscuro),
+      builder: (dialogo) => StatefulBuilder(
+        builder: (dialogo, actualizar) {
+          final otro = seleccion == -1;
+          final detalle = controlador.text.trim();
+
+          String? motivoFinal;
+          if (seleccion != null) {
+            if (otro) {
+              motivoFinal = detalle.length >= 5 ? detalle : null;
+            } else {
+              final razon = motivos[seleccion!];
+              motivoFinal = detalle.isEmpty ? razon : '$razon. $detalle';
+            }
+          }
+
+          Widget opcion(int indice, String texto) {
+            final elegida = seleccion == indice;
+
+            return ListTile(
+              dense: true,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+              selected: elegida,
+              selectedColor: ColoresApp.coral,
+              selectedTileColor: const Color(0xFFFFF1EC),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
               ),
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: controlador,
-                autofocus: true,
-                maxLines: 3,
-                maxLength: 300,
-                decoration: const InputDecoration(
-                  labelText: 'Motivo',
-                  hintText: 'Escribe al menos 5 caracteres.',
+              leading: Icon(
+                elegida ? Icons.radio_button_checked : Icons.radio_button_off,
+              ),
+              title: Text(texto),
+              onTap: () => actualizar(() => seleccion = indice),
+            );
+          }
+
+          return AlertDialog(
+            title: const Text('¿Por qué cancelas?'),
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text(
+                      'Tu contraparte verá el motivo de la cancelación.',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: ColoresApp.grisOscuro,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    for (var i = 0; i < motivos.length; i++)
+                      opcion(i, motivos[i]),
+                    opcion(-1, 'Otro motivo'),
+                    if (seleccion != null) ...[
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: controlador,
+                        autofocus: otro,
+                        minLines: 2,
+                        maxLines: 4,
+                        maxLength: 200,
+                        decoration: InputDecoration(
+                          labelText: otro
+                              ? 'Escribe el motivo'
+                              : 'Cuéntanos más (opcional)',
+                          helperText: otro
+                              ? 'Escribe al menos 5 caracteres.'
+                              : null,
+                        ),
+                        onChanged: (_) => actualizar(() {}),
+                      ),
+                    ],
+                  ],
                 ),
-                validator: (valor) {
-                  final limpio = valor?.trim() ?? '';
-                  if (limpio.length < 5) {
-                    return 'Escribe al menos 5 caracteres.';
-                  }
-                  if (limpio.length > 300) {
-                    return 'El motivo no puede superar 300 caracteres.';
-                  }
-                  return null;
-                },
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogo),
+                child: const Text('Volver'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: ColoresApp.coral,
+                ),
+                onPressed: motivoFinal == null
+                    ? null
+                    : () => Navigator.pop(dialogo, motivoFinal),
+                child: const Text('Confirmar cancelación'),
               ),
             ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogo),
-            child: const Text('Volver'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: ColoresApp.coral),
-            onPressed: () {
-              if (formulario.currentState!.validate()) {
-                Navigator.pop(dialogo, controlador.text.trim());
-              }
-            },
-            child: const Text('Confirmar cancelación'),
-          ),
-        ],
+          );
+        },
       ),
     );
   }
@@ -372,7 +438,10 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
     Map<String, dynamic>? datos;
 
     if (accion == 'cancelar') {
-      final motivo = await _pedirMotivoCancelacion();
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      final motivo = await _pedirMotivoCancelacion(
+        soySolicitante: uid != null && _servicio?['solicitanteUid'] == uid,
+      );
       if (!mounted || motivo == null) return;
       datos = {'motivo': motivo};
     } else {
