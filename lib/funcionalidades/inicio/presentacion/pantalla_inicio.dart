@@ -29,8 +29,14 @@ import '../../bienvenida/presentacion/pantalla_bienvenida.dart';
 import '../../administrador/datos/repositorio_admin.dart';
 import '../../administrador/presentacion/pantalla_admin.dart';
 import '../../proveedor/presentacion/pantalla_solicitud_proveedor.dart';
+import '../../billetera/datos/repositorio_billetera.dart';
+import '../../billetera/presentacion/pantalla_billetera.dart';
 
 import '../../../nucleo/servicios/servicio_notificaciones.dart';
+import '../../../nucleo/servicios/catalogo_categorias.dart';
+import '../../../nucleo/servicios/cliente_api.dart';
+import '../../soporte/presentacion/dialogo_verificar_telefono.dart';
+import '../../soporte/presentacion/pantalla_ayuda.dart';
 
 class PantallaInicio extends StatefulWidget {
   const PantallaInicio({super.key, required this.perfil});
@@ -64,6 +70,9 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
 
   /// Número de la campanita; se actualiza cada 30 segundos.
   int _notificacionesSinLeer = 0;
+
+  /// Saldo disponible que se muestra arriba en el rol de prestador.
+  int? _saldoCentavos;
   Timer? _temporizadorNotificaciones;
 
   String _ciudad = 'Riobamba';
@@ -113,6 +122,11 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
         _verificarAdmin();
         _mostrarAvisosPendientes();
         _iniciarContadorNotificaciones();
+        if (Firebase.apps.isNotEmpty) {
+          CatalogoCategorias.cargar().then((cambiaron) {
+            if (cambiaron && mounted) setState(() {});
+          });
+        }
       }
     });
   }
@@ -127,10 +141,36 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
     if (Firebase.apps.isEmpty) return;
 
     _actualizarNotificacionesSinLeer();
+    _actualizarSaldo();
     _temporizadorNotificaciones = Timer.periodic(
       const Duration(seconds: 30),
-      (_) => _actualizarNotificacionesSinLeer(),
+      (_) {
+        _actualizarNotificacionesSinLeer();
+        _actualizarSaldo();
+      },
     );
+  }
+
+  /// Consulta el saldo solo si está en el rol de prestador.
+  Future<void> _actualizarSaldo() async {
+    if (Firebase.apps.isEmpty || !_esPrestador) return;
+
+    try {
+      final billetera = await RepositorioBilletera().obtener();
+      final saldo = (billetera['disponibleCentavos'] as num?)?.toInt() ?? 0;
+      if (mounted && saldo != _saldoCentavos) {
+        setState(() => _saldoCentavos = saldo);
+      }
+    } catch (_) {
+      // Sin conexión: se deja el valor anterior.
+    }
+  }
+
+  Future<void> _abrirSaldo() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(builder: (_) => const PantallaBilletera()),
+    );
+    _actualizarSaldo();
   }
 
   Future<void> _actualizarNotificacionesSinLeer() async {
@@ -333,6 +373,7 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
           if (_foto != null) 'foto': _foto,
         };
       });
+      _actualizarSaldo();
     } catch (error) {
       if (mounted) {
         final mensaje = error.toString().replaceFirst('Exception: ', '').trim();
@@ -885,6 +926,71 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
     );
   }
 
+  /// Teléfono con su estado de verificación por SMS.
+  Widget _datoTelefono() {
+    final telefono = '${_perfil['telefono'] ?? ''}'.trim();
+    if (telefono.isEmpty) return const SizedBox.shrink();
+
+    final verificado =
+        _perfil['telefonoVerificado'] == true &&
+        _perfil['telefonoVerificadoNumero'] == telefono;
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Teléfono',
+                  style: TextStyle(
+                    color: ColoresApp.verdeAzulado,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    Flexible(child: Text(telefono)),
+                    if (verificado) ...[
+                      const SizedBox(width: 6),
+                      const Tooltip(
+                        message: 'Teléfono verificado',
+                        child: Icon(
+                          Icons.verified,
+                          size: 18,
+                          color: ColoresApp.verdeAzulado,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+            ),
+          ),
+          if (!verificado)
+            TextButton.icon(
+              onPressed: _verificarTelefono,
+              icon: const Icon(Icons.sms_outlined, size: 18),
+              label: const Text('Verificar'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _verificarTelefono() async {
+    final verificado = await mostrarDialogoVerificarTelefono(context);
+    if (!verificado || !mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('¡Listo! Tu teléfono quedó verificado.')),
+    );
+    await _cargarPerfil();
+  }
+
   Widget _datoPerfil(String etiqueta, String valor) {
     if (valor.trim().isEmpty) {
       return const SizedBox.shrink();
@@ -920,6 +1026,7 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
 
     try {
       await ServicioNotificaciones.quitarToken(); // <-- nueva
+      await ClienteApi.limpiarCache();
       await FirebaseAuth.instance.signOut();
 
       if (!mounted) return;
@@ -1003,6 +1110,7 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
   void _seleccionarSeccion(int indice) {
     setState(() => _seccion = indice);
     _actualizarNotificacionesSinLeer();
+    _actualizarSaldo();
     if (indice == 3) {
       _cargarPerfil();
       _verificarAdmin();
@@ -1228,9 +1336,31 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
                 ),
                 const SizedBox(height: 12),
                 _tarjetaProveedor(),
+                if (_proveedorAprobado) ...[
+                  const SizedBox(height: 10),
+                  TarjetaHelpi(
+                    child: ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(
+                        Icons.account_balance_wallet_outlined,
+                        color: ColoresApp.verdeAzulado,
+                      ),
+                      title: const Text(
+                        'Mi saldo',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      subtitle: const Text(
+                        'Recarga saldo para aceptar solicitudes y revisa tus movimientos.',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: _abrirSaldo,
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 16),
 
-                _datoPerfil('Teléfono', '${_perfil['telefono'] ?? ''}'),
+                _datoTelefono(),
 
                 _datoPerfil(
                   'Ciudad del perfil',
@@ -1312,6 +1442,30 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
                           modo: ModoTerminos.consulta,
                           pestanaInicial: 1,
                         ),
+                      ),
+                    );
+                  },
+                ),
+
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(
+                    Icons.support_agent_outlined,
+                    color: ColoresApp.verdeAzulado,
+                  ),
+                  title: const Text(
+                    'Ayuda y soporte',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: const Text(
+                    'Preguntas frecuentes y mensajes a soporte',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  trailing: const Icon(Icons.chevron_right, size: 20),
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const PantallaAyuda(),
                       ),
                     );
                   },
@@ -1525,6 +1679,8 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
               foto: _foto,
               guardandoRol: _guardandoRol,
               notificacionesSinLeer: _notificacionesSinLeer,
+              saldoCentavos: _saldoCentavos,
+              alAbrirSaldo: _abrirSaldo,
               alCambiarSeccion: _seleccionarSeccion,
               alCambiarRol: _cambiarRol,
               alCambiarUbicacion: _cambiarUbicacion,

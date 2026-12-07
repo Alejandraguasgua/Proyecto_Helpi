@@ -45,6 +45,9 @@ dependencies:
   mapbox_maps_flutter: ^3.0.0
   flutter_dotenv: ^6.0.0
   firebase_messaging: ^17.1.0
+  url_launcher: ^6.3.1
+  flutter_map: ^8.2.1
+  latlong2: ^0.9.1
 
 dev_dependencies:
   flutter_test:

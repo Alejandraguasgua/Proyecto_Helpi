@@ -74,6 +74,23 @@ class RepositorioAdmin {
     );
   }
 
+  /// Saldo y movimientos de la billetera de un usuario.
+  Future<Map<String, dynamic>> billeteraDe(String uid) {
+    return _api.enviar(
+      'GET',
+      '/admin/usuarios/${Uri.encodeComponent(uid)}/billetera',
+    );
+  }
+
+  /// Suma (positivo) o resta (negativo) saldo disponible.
+  Future<void> ajustarSaldo(String uid, int montoCentavos, String motivo) async {
+    await _api.enviar(
+      'POST',
+      '/admin/usuarios/${Uri.encodeComponent(uid)}/saldo',
+      datos: {'montoCentavos': montoCentavos, 'motivo': motivo.trim()},
+    );
+  }
+
   /// Elimina al usuario y todo lo relacionado: perfil, solicitudes publicadas,
   /// notificaciones, reportes, fotos de cédula, permisos y su cuenta de acceso.
   Future<Map<String, dynamic>> eliminarUsuario(String uid, {String? motivo}) {
@@ -233,6 +250,57 @@ class RepositorioAdmin {
       'POST',
       '/admin/usuarios/${Uri.encodeComponent(uid)}/revocar-proveedor',
       datos: {'motivo': motivo.trim()},
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Configuración y estadísticas
+  // ---------------------------------------------------------------------------
+
+  /// { categorias: [...], comisionPorcentaje: 13 }
+  Future<Map<String, dynamic>> configuracion() =>
+      _api.enviar('GET', '/admin/configuracion');
+
+  Future<Map<String, dynamic>> guardarConfiguracion({
+    List<String>? categorias,
+    num? comisionPorcentaje,
+  }) {
+    return _api.enviar(
+      'PATCH',
+      '/admin/configuracion',
+      datos: {
+        if (categorias != null) 'categorias': categorias,
+        if (comisionPorcentaje != null) 'comisionPorcentaje': comisionPorcentaje,
+      },
+    );
+  }
+
+  /// Totales de dinero, servicios por estado y por mes.
+  Future<Map<String, dynamic>> estadisticas() =>
+      _api.enviar('GET', '/admin/estadisticas');
+
+  // ---------------------------------------------------------------------------
+  // Soporte
+  // ---------------------------------------------------------------------------
+
+  /// `estado`: abierto o atendido.
+  Future<List<Map<String, dynamic>>> mensajesSoporte({
+    String estado = 'abierto',
+  }) async {
+    final respuesta = await _api.enviar(
+      'GET',
+      '/admin/soporte',
+      consulta: {'estado': estado},
+    );
+    return _lista(respuesta['datos']);
+  }
+
+  /// El usuario recibe la respuesta en sus alertas (y por correo si está configurado).
+  Future<void> responderSoporte(String id, String respuesta) async {
+    await _api.enviar(
+      'PATCH',
+      '/admin/soporte/${Uri.encodeComponent(id)}',
+      datos: {'respuesta': respuesta.trim()},
     );
   }
 

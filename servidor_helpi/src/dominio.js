@@ -164,6 +164,76 @@ function cedulaEcuatorianaValida(cedula) {
   return (10 - (suma % 10)) % 10 === Number(cedula[9]);
 }
 
+// --- Billetera (saldo de los prestadores) ---------------------------------
+// Al aceptar una solicitud se retiene un % del valor del servicio del saldo
+// del prestador. Al completarse, lo retenido se cobra; si se cancela, se
+// devuelve al saldo disponible.
+const COMISION_PORCENTAJE = Number(process.env.HELPI_COMISION_PORCENTAJE ?? 13);
+const RECARGA_MINIMA_CENTAVOS = 100; // USD 1.00
+const RECARGA_MAXIMA_CENTAVOS = 50000; // USD 500.00
+
+function calcularComision(montoCentavos, porcentaje = COMISION_PORCENTAJE) {
+  const monto = Number(montoCentavos) || 0;
+  return Math.max(0, Math.round((monto * porcentaje) / 100));
+}
+
+function dolares(centavos) {
+  return `USD ${((Number(centavos) || 0) / 100).toFixed(2)}`;
+}
+
+/**
+ * Línea de tiempo de una solicitud: cada cambio de estado queda registrado
+ * con quién lo hizo y cuándo. Se guardan como máximo 50 eventos.
+ */
+function conHistorial(solicitud, entrada) {
+  const anterior = Array.isArray(solicitud.historial) ? solicitud.historial : [];
+  const evento = {
+    estado: entrada.estado,
+    accion: entrada.accion,
+    por: entrada.por,
+    fecha: entrada.fecha,
+    ...(entrada.motivo ? { motivo: entrada.motivo } : {}),
+  };
+  return [...anterior, evento].slice(-50);
+}
+
+/** Evita que el texto escrito por usuarios se interprete como HTML en los correos. */
+function escaparHtml(valor) {
+  return String(valor ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** Diseño común de los correos de Helpi. */
+function plantillaCorreo(titulo, contenido) {
+  return `<!doctype html><html><body style="margin:0;background:#f1f5f9;font-family:Arial,sans-serif">
+<div style="max-width:560px;margin:24px auto;background:#ffffff;border-radius:16px;overflow:hidden">
+<div style="background:#087F8C;color:#ffffff;padding:18px 24px;font-size:20px;font-weight:bold">Helpi</div>
+<div style="padding:24px;color:#15324F;font-size:15px;line-height:1.5">
+<h2 style="margin-top:0;font-size:18px">${escaparHtml(titulo)}</h2>${contenido}
+</div>
+<div style="padding:14px 24px;color:#64748b;font-size:12px;border-top:1px solid #e2e8f0">
+Recibes este correo porque tienes una cuenta en Helpi.</div></div></body></html>`;
+}
+
+/** Oculta el teléfono para mostrarlo: +593 •••• 4567 */
+function telefonoOculto(telefono) {
+  const limpio = String(telefono || '');
+  return limpio.length > 4 ? `${limpio.slice(0, 4)} •••• ${limpio.slice(-4)}` : limpio;
+}
+
+function billeteraVacia(uid) {
+  return {
+    uid,
+    disponibleCentavos: 0,
+    retenidoCentavos: 0,
+    totalRecargadoCentavos: 0,
+    totalComisionesCentavos: 0,
+  };
+}
+
 const TIPOS_DOCUMENTO_PROVEEDOR = ['cedula_frente', 'cedula_reverso', 'selfie'];
 const DOCUMENTOS_PROVEEDOR_OBLIGATORIOS = ['cedula_frente', 'cedula_reverso'];
 const BYTES_MAXIMOS_DOCUMENTO = 450 * 1024;
@@ -236,14 +306,14 @@ function coordenadas(valor) {
   };
 }
 
-function validarSolicitud(datos, ahora = new Date()) {
+function validarSolicitud(datos, ahora = new Date(), listaCategorias = categorias) {
   exigir(
     datos && typeof datos === 'object',
     'Faltan los datos de la solicitud.',
   );
 
   exigir(
-    categorias.includes(datos.categoria),
+    listaCategorias.includes(datos.categoria),
     'Selecciona una categoría válida.',
   );
 
@@ -312,9 +382,40 @@ function distanciaKm(origen, destino) {
 }
 
 class ServicioHelpi {
-  constructor(almacen, reloj = () => new Date()) {
+  /**
+   * `opciones.correo` (SendGrid) y `opciones.sms` (Twilio) son opcionales;
+   * sin ellos no se envían correos ni se puede verificar el teléfono.
+   */
+  constructor(almacen, reloj = () => new Date(), opciones = {}) {
     this.almacen = almacen;
     this.reloj = reloj;
+    this.correo = opciones.correo ?? null;
+    this.sms = opciones.sms ?? null;
+  }
+
+  /** Envía un correo sin bloquear ni romper la operación si falla. */
+  avisarPorCorreo(destino, asunto, html) {
+    if (!destino || !this.correo) return;
+
+    Promise.resolve()
+      .then(() =>
+        this.correo.enviar({
+          para: destino,
+          asunto,
+          html: plantillaCorreo(asunto, html),
+        }),
+      )
+      .catch((error) => console.error('No se pudo enviar el correo:', error.message));
+  }
+
+  /** Busca el correo del usuario y le envía el mensaje (en segundo plano). */
+  correoAUsuario(uid, asunto, html) {
+    if (!uid || !this.correo) return;
+
+    this.almacen
+      .get(`usuarios/${uid}`)
+      .then((perfil) => this.avisarPorCorreo(perfil?.correo, asunto, html))
+      .catch(() => {});
   }
 
   async perfil(uid, { exigirTerminos = true } = {}) {
@@ -344,6 +445,8 @@ class ServicioHelpi {
   }
 
   async actualizarPerfil(uid, datos = {}, { esAdmin = false } = {}) {
+    const configuracion = await this.configuracion();
+
     exigir(
       datos && typeof datos === 'object',
       'Faltan los datos del perfil.',
@@ -401,6 +504,10 @@ class ServicioHelpi {
           400,
         );
         camposPermitidos.telefono = telLimpio;
+        // Si cambia el número, hay que verificarlo de nuevo.
+        if (telLimpio !== usuarioExistente?.telefonoVerificadoNumero) {
+          camposPermitidos.telefonoVerificado = false;
+        }
       }
 
       if (datos.ciudad !== undefined) {
@@ -450,7 +557,7 @@ class ServicioHelpi {
 
       if (Array.isArray(datos.categorias)) {
         camposPermitidos.categorias = datos.categorias.filter(
-          (cat) => categorias.includes(cat),
+          (cat) => configuracion.categorias.includes(cat),
         );
       }
 
@@ -504,7 +611,7 @@ class ServicioHelpi {
     };
   }
 
-  async aceptarTerminos(uid, datos) {
+  async aceptarTerminos(uid, datos, { correo } = {}) {
     exigir(
       datos && typeof datos === 'object',
       'Faltan los datos de aceptación.',
@@ -535,7 +642,9 @@ class ServicioHelpi {
       fechaAceptacion: fechaServidor,
     };
 
-    return this.almacen.atomic(async (transaccion) => {
+    let primeraVez = false;
+
+    const resultado = await this.almacen.atomic(async (transaccion) => {
       const usuarioExistente =
         (await transaccion.get(`usuarios/${uid}`)) || {};
 
@@ -583,6 +692,7 @@ class ServicioHelpi {
       )
         ? usuarioExistente.historialAceptacionesTerminos
         : [];
+      primeraVez = historialPrevio.length === 0;
 
       // Actualiza la aceptación vigente y su historial en el perfil del usuario
       transaccion.set(`usuarios/${uid}`, {
@@ -601,12 +711,25 @@ class ServicioHelpi {
         datos: aceptacion,
       };
     });
+
+    if (primeraVez) {
+      this.avisarPorCorreo(
+        correo,
+        '¡Bienvenido a Helpi!',
+        '<p>Tu cuenta está lista. En Helpi puedes pedir ayuda a personas de tu ' +
+          'zona o, si quieres ofrecer tus servicios, solicitar ser proveedor ' +
+          'desde <b>Mi perfil</b>.</p>',
+      );
+    }
+
+    return resultado;
   }
 
   async crear(uid, datos) {
     await this.perfil(uid);
+    const configuracion = await this.configuracion();
 
-    const campos = validarSolicitud(datos, this.reloj());
+    const campos = validarSolicitud(datos, this.reloj(), configuracion.categorias);
     let claveIdempotencia = null;
 
     if (
@@ -646,6 +769,12 @@ class ServicioHelpi {
           estado: 'Publicada',
           creada: ahoraIso,
           version: 1,
+          historial: conHistorial({}, {
+            estado: 'Publicada',
+            accion: 'publicar',
+            por: 'solicitante',
+            fecha: ahoraIso,
+          }),
         };
 
         transaccion.set(`solicitudes/${identificador}`, solicitud);
@@ -676,6 +805,12 @@ class ServicioHelpi {
       estado: 'Publicada',
       creada: ahoraIso,
       version: 1,
+      historial: conHistorial({}, {
+        estado: 'Publicada',
+        accion: 'publicar',
+        por: 'solicitante',
+        fecha: ahoraIso,
+      }),
     };
 
     await this.almacen.set(
@@ -715,6 +850,7 @@ class ServicioHelpi {
 
   async listar(uid, filtros = {}) {
     await this.perfil(uid);
+    const configuracion = await this.configuracion();
 
     exigir(
       !(filtros.mias === 'true' && filtros.aceptadas === 'true'),
@@ -749,7 +885,7 @@ class ServicioHelpi {
     if (filtros.categoria != null && String(filtros.categoria).trim() !== '') {
       categoriaFiltro = String(filtros.categoria).trim();
       exigir(
-        categorias.includes(categoriaFiltro),
+        configuracion.categorias.includes(categoriaFiltro),
         'Selecciona una categoría válida.',
         400,
       );
@@ -993,9 +1129,14 @@ class ServicioHelpi {
       400,
     );
 
+    const configuracion = await this.configuracion();
+    const existente = await this.almacen.get(`solicitudes/${identificador}`);
     const campos = validarSolicitud(
       datos,
       this.reloj(),
+      // Al editar se acepta también la categoría que ya tenía, aunque el
+      // administrador la haya quitado de la lista.
+      [...configuracion.categorias, existente?.categoria].filter(Boolean),
     );
 
     const ahoraIso = this.reloj().toISOString();
@@ -1039,6 +1180,12 @@ class ServicioHelpi {
         ...campos,
         actualizada: ahoraIso,
         version: solicitud.version + 1,
+        historial: conHistorial(solicitud, {
+          estado: 'Publicada',
+          accion: 'editar',
+          por: 'solicitante',
+          fecha: ahoraIso,
+        }),
       };
 
       transaccion.set(
@@ -1057,7 +1204,58 @@ class ServicioHelpi {
     motivo = '',
     { esAdmin = false } = {},
   ) {
+    const resultado = await this.cambiarEstadoTransaccion(
+      uid,
+      identificador,
+      accion,
+      motivo,
+      { esAdmin },
+    );
+
+    this.correosPorCambioDeEstado(accion, resultado, uid);
+    return resultado;
+  }
+
+  /** Correos a la contraparte cuando un servicio se acepta, completa o cancela. */
+  correosPorCambioDeEstado(accion, solicitud, uidActor) {
+    if (!this.correo || !solicitud) return;
+
+    const titulo = escaparHtml(solicitud.titulo || 'tu servicio');
+
+    if (accion === 'aceptar') {
+      this.correoAUsuario(
+        solicitud.solicitanteUid,
+        'Aceptaron tu solicitud',
+        `<p>Un prestador aceptó <b>${titulo}</b>. Abre Helpi para ver sus datos y coordinar.</p>`,
+      );
+    } else if (accion === 'confirmar') {
+      this.correoAUsuario(
+        solicitud.prestadorUid,
+        'Servicio completado',
+        `<p>El solicitante confirmó que <b>${titulo}</b> se completó. ¡Buen trabajo!</p>`,
+      );
+    } else if (accion === 'cancelar') {
+      const otro =
+        uidActor === solicitud.solicitanteUid
+          ? solicitud.prestadorUid
+          : solicitud.solicitanteUid;
+      this.correoAUsuario(
+        otro,
+        'Servicio cancelado',
+        `<p>Se canceló <b>${titulo}</b>.</p><p>Motivo: ${escaparHtml(solicitud.motivoCancelacion || 'no indicado')}</p>`,
+      );
+    }
+  }
+
+  async cambiarEstadoTransaccion(
+    uid,
+    identificador,
+    accion,
+    motivo = '',
+    { esAdmin = false } = {},
+  ) {
     const perfil = await this.perfil(uid);
+    const { comisionPorcentaje } = await this.configuracion();
 
     return this.almacen.atomic(async (transaccion) => {
       const solicitud = await transaccion.get(
@@ -1087,6 +1285,14 @@ class ServicioHelpi {
       let tipoAviso;
       let tituloAviso;
       let mensajeAviso;
+      let comision = 0;
+      let billeteraComision = null;
+
+      // Comisión retenida que se cobrará (confirmar) o devolverá (cancelar).
+      const tieneRetencion =
+        solicitud.comisionEstado === 'retenida' &&
+        Boolean(solicitud.comisionPrestadorUid) &&
+        (solicitud.comisionRetenidaCentavos ?? 0) > 0;
 
       if (accion === 'aceptar') {
         exigir(
@@ -1131,6 +1337,19 @@ class ServicioHelpi {
           403,
         );
 
+        // Se necesita saldo para cubrir la comisión que se retendrá.
+        comision = calcularComision(solicitud.montoCentavos, comisionPorcentaje);
+        billeteraComision =
+          (await transaccion.get(`billeteras/${uid}`)) ?? billeteraVacia(uid);
+
+        exigir(
+          (billeteraComision.disponibleCentavos ?? 0) >= comision,
+          `Saldo insuficiente. Para aceptar este servicio necesitas ${dolares(comision)} ` +
+            `disponibles (${comisionPorcentaje}% del valor). Tu saldo disponible es ` +
+            `${dolares(billeteraComision.disponibleCentavos)}. Recarga tu saldo para continuar.`,
+          402,
+        );
+
         estado = 'Aceptada';
         tipoAviso = 'solicitud_aceptada';
         tituloAviso = 'Solicitud aceptada';
@@ -1171,6 +1390,13 @@ class ServicioHelpi {
           409,
         );
 
+        if (tieneRetencion) {
+          billeteraComision =
+            (await transaccion.get(
+              `billeteras/${solicitud.comisionPrestadorUid}`,
+            )) ?? billeteraVacia(solicitud.comisionPrestadorUid);
+        }
+
         estado = 'Completada';
         tipoAviso = 'servicio_completado';
         tituloAviso = 'Servicio completado';
@@ -1200,6 +1426,13 @@ class ServicioHelpi {
           409,
         );
 
+        if (tieneRetencion) {
+          billeteraComision =
+            (await transaccion.get(
+              `billeteras/${solicitud.comisionPrestadorUid}`,
+            )) ?? billeteraVacia(solicitud.comisionPrestadorUid);
+        }
+
         estado = 'Cancelada';
         tipoAviso = 'servicio_cancelado';
         tituloAviso = 'Servicio cancelado';
@@ -1221,6 +1454,14 @@ class ServicioHelpi {
       if (accion === 'aceptar') {
         actualizada.prestadorUid = uid;
       }
+
+      actualizada.historial = conHistorial(solicitud, {
+        estado,
+        accion,
+        por: accion === 'aceptar' || esPrestador ? 'prestador' : 'solicitante',
+        fecha: ahoraIso,
+        motivo: accion === 'cancelar' ? motivo : null,
+      });
 
       if (accion === 'finalizar') {
         actualizada.finalizacionSolicitada = true;
@@ -1281,6 +1522,52 @@ class ServicioHelpi {
                  leida: false,
                  fechaLectura: null,
                  creada: ahoraIso,
+               });
+             }
+           }
+
+           // Movimientos del saldo del prestador.
+           if (accion === 'aceptar') {
+             actualizada.comisionRetenidaCentavos = comision;
+             actualizada.comisionPrestadorUid = uid;
+             actualizada.comisionEstado = comision > 0 ? 'retenida' : null;
+
+             if (comision > 0) {
+               this.registrarMovimientoBilletera(transaccion, billeteraComision, {
+                 tipo: 'retencion',
+                 disponible: -comision,
+                 retenido: comision,
+                 montoCentavos: comision,
+                 solicitud: actualizada,
+                 descripcion: `Retención del ${comisionPorcentaje}% por aceptar "${tituloServicio}"`,
+                 ahoraIso,
+               });
+             }
+           } else if (billeteraComision && tieneRetencion) {
+             const retenido = solicitud.comisionRetenidaCentavos;
+
+             if (accion === 'confirmar') {
+               actualizada.comisionEstado = 'cobrada';
+               this.registrarMovimientoBilletera(transaccion, billeteraComision, {
+                 tipo: 'comision_cobrada',
+                 disponible: 0,
+                 retenido: -retenido,
+                 comisiones: retenido,
+                 montoCentavos: retenido,
+                 solicitud: actualizada,
+                 descripcion: `Comisión cobrada por completar "${tituloServicio}"`,
+                 ahoraIso,
+               });
+             } else if (accion === 'cancelar') {
+               actualizada.comisionEstado = 'liberada';
+               this.registrarMovimientoBilletera(transaccion, billeteraComision, {
+                 tipo: 'retencion_liberada',
+                 disponible: retenido,
+                 retenido: -retenido,
+                 montoCentavos: retenido,
+                 solicitud: actualizada,
+                 descripcion: `Devolución de lo retenido: se canceló "${tituloServicio}"`,
+                 ahoraIso,
                });
              }
            }
@@ -1418,6 +1705,7 @@ class ServicioHelpi {
 
   async duplicar(uid, identificador, datos = {}) {
     await this.perfil(uid);
+    const configuracion = await this.configuracion();
 
     exigir(
       datos && typeof datos === 'object',
@@ -1492,7 +1780,7 @@ class ServicioHelpi {
         fechaServicio: datos.fechaServicio,
       };
 
-      const campos = validarSolicitud(borrador, ahora);
+      const campos = validarSolicitud(borrador, ahora, configuracion.categorias);
       const nuevoId = randomUUID();
 
       const nuevaSolicitud = {
@@ -1503,6 +1791,12 @@ class ServicioHelpi {
         estado: 'Publicada',
         creada: ahoraIso,
         version: 1,
+        historial: conHistorial({}, {
+          estado: 'Publicada',
+          accion: 'publicar',
+          por: 'solicitante',
+          fecha: ahoraIso,
+        }),
       };
 
       transaccion.set(
@@ -2260,6 +2554,12 @@ class ServicioHelpi {
         ? null
         : texto(datos.motivo, 'Motivo', 3, 300);
 
+    // Si había una comisión retenida, se devuelve al prestador antes de borrar.
+    await this.liberarComisionSiCorresponde(
+      identificador,
+      'un administrador eliminó la solicitud.',
+    );
+
     const { calificaciones } = await this.borrarSolicitudCompleta(identificador);
 
     // 4. Avisa a los participantes que la solicitud ya no existe.
@@ -2369,6 +2669,659 @@ class ServicioHelpi {
   }
 
   // ---------------------------------------------------------------------------
+  // Configuración editable por el administrador (categorías y comisión)
+  // ---------------------------------------------------------------------------
+
+  /** Lee `configuracion/general` (con caché de 30 s) o usa los valores por defecto. */
+  async configuracion() {
+    const ahora = this.reloj().getTime();
+
+    if (this._configuracion && this._configuracion.hasta > ahora) {
+      return this._configuracion.valor;
+    }
+
+    let guardada = null;
+    try {
+      guardada = await this.almacen.get('configuracion/general');
+    } catch (error) {
+      guardada = null;
+    }
+
+    const lista = Array.isArray(guardada?.categorias)
+      ? guardada.categorias.map((c) => String(c).trim()).filter(Boolean)
+      : [];
+    const porcentaje = Number(guardada?.comisionPorcentaje);
+
+    const valor = {
+      categorias: lista.length > 0 ? lista : [...categorias],
+      comisionPorcentaje:
+        Number.isFinite(porcentaje) && porcentaje >= 0 && porcentaje <= 50
+          ? porcentaje
+          : COMISION_PORCENTAJE,
+    };
+
+    this._configuracion = { valor, hasta: ahora + 30 * 1000 };
+    return valor;
+  }
+
+  async actualizarConfiguracionAdmin(admin, datos = {}) {
+    const actual = await this.configuracion();
+    const nueva = { ...actual };
+    const cambios = {};
+
+    if (datos.categorias !== undefined) {
+      exigir(
+        Array.isArray(datos.categorias),
+        'Las categorías deben ser una lista.',
+      );
+
+      const lista = [];
+      for (const valor of datos.categorias) {
+        const nombre = texto(valor, 'Categoría', 2, 40);
+        exigir(
+          !lista.some((c) => c.toLowerCase() === nombre.toLowerCase()),
+          `La categoría "${nombre}" está repetida.`,
+        );
+        lista.push(nombre);
+      }
+
+      exigir(
+        lista.length >= 1 && lista.length <= 20,
+        'Debe haber entre 1 y 20 categorías.',
+      );
+
+      nueva.categorias = lista;
+      cambios.categorias = lista;
+    }
+
+    if (datos.comisionPorcentaje !== undefined) {
+      const porcentaje = Number(datos.comisionPorcentaje);
+      exigir(
+        Number.isFinite(porcentaje) && porcentaje >= 0 && porcentaje <= 50,
+        'La comisión debe estar entre 0% y 50%.',
+      );
+
+      nueva.comisionPorcentaje = Math.round(porcentaje * 10) / 10;
+      cambios.comisionPorcentaje = nueva.comisionPorcentaje;
+    }
+
+    exigir(Object.keys(cambios).length > 0, 'No hay cambios para guardar.');
+
+    await this.almacen.set('configuracion/general', {
+      ...nueva,
+      actualizadaPor: admin.uid,
+      actualizada: this.reloj().toISOString(),
+    });
+
+    this._configuracion = null;
+
+    await this.registrarAccionAdmin(
+      admin,
+      'configuracion_actualizada',
+      'configuracion',
+      'general',
+      cambios,
+    );
+
+    return nueva;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Verificación del teléfono por SMS
+  // ---------------------------------------------------------------------------
+
+  async enviarCodigoTelefono(uid) {
+    exigir(this.sms, 'La verificación por SMS no está disponible en el servidor.', 503);
+
+    const perfil = await this.perfil(uid);
+    const telefono = String(perfil.telefono || '').trim();
+
+    exigir(
+      /^\+5939[0-9]{8}$/.test(telefono),
+      'Primero registra un teléfono válido (+593 9XXXXXXXX) en tu perfil.',
+    );
+    exigir(
+      !(perfil.telefonoVerificado === true && perfil.telefonoVerificadoNumero === telefono),
+      'Tu teléfono ya está verificado.',
+      409,
+    );
+
+    // Un envío por minuto como máximo.
+    const control = await this.almacen.get(`verificaciones_telefono/${uid}`);
+    const ahora = this.reloj();
+    if (control?.ultimoEnvio) {
+      const segundos = (ahora.getTime() - new Date(control.ultimoEnvio).getTime()) / 1000;
+      exigir(
+        segundos >= 60,
+        `Espera ${Math.ceil(60 - segundos)} segundos para pedir otro código.`,
+        429,
+      );
+    }
+
+    await this.sms.iniciar(telefono);
+
+    await this.almacen.set(`verificaciones_telefono/${uid}`, {
+      uid,
+      telefono,
+      ultimoEnvio: ahora.toISOString(),
+      envios: (control?.envios ?? 0) + 1,
+    });
+
+    return {
+      enviado: true,
+      telefono: telefonoOculto(telefono),
+      modoPrueba: this.sms.modoPrueba === true,
+    };
+  }
+
+  async verificarCodigoTelefono(uid, datos = {}) {
+    exigir(this.sms, 'La verificación por SMS no está disponible en el servidor.', 503);
+
+    const codigo = String(datos.codigo ?? '').trim();
+    exigir(/^[0-9]{4,10}$/.test(codigo), 'Escribe el código que te llegó por SMS.');
+
+    const perfil = await this.perfil(uid);
+    const telefono = String(perfil.telefono || '').trim();
+    const aprobado = await this.sms.comprobar(telefono, codigo);
+
+    exigir(aprobado, 'El código es incorrecto o ya venció. Pide uno nuevo.');
+
+    await this.almacen.atomic(async (t) => {
+      const actual = await t.get(`usuarios/${uid}`);
+      t.set(`usuarios/${uid}`, {
+        ...actual,
+        telefonoVerificado: true,
+        telefonoVerificadoNumero: telefono,
+        telefonoVerificadoEn: this.reloj().toISOString(),
+      });
+    });
+
+    await this.almacen.delete(`verificaciones_telefono/${uid}`);
+
+    return { correcto: true, telefonoVerificado: true };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Ayuda y soporte
+  // ---------------------------------------------------------------------------
+
+  /** El usuario envía un mensaje al equipo de soporte. */
+  async crearTicketSoporte(uid, datos = {}) {
+    const perfil = await this.almacen.get(`usuarios/${uid}`);
+    exigir(perfil, 'Completa tu perfil antes de escribir a soporte.', 409);
+
+    const tema = ['cuenta', 'pagos', 'servicio', 'seguridad', 'otro'].includes(datos.tema)
+      ? datos.tema
+      : 'otro';
+    const asunto = texto(datos.asunto, 'Asunto', 3, 80);
+    const mensaje = texto(datos.mensaje, 'Mensaje', 10, 1000);
+
+    // Máximo 5 mensajes abiertos por persona, para evitar abusos.
+    const abiertos = (await this.listarTodo('tickets_soporte', 'uid', uid)).filter(
+      (t) => t.estado === 'abierto',
+    );
+    exigir(
+      abiertos.length < 5,
+      'Ya tienes 5 mensajes sin responder. Espera la respuesta del equipo.',
+      429,
+    );
+
+    const id = randomUUID();
+    const ticket = {
+      id,
+      uid,
+      nombre: perfil.nombre ?? '',
+      correo: perfil.correo ?? '',
+      tema,
+      asunto,
+      mensaje,
+      estado: 'abierto',
+      respuesta: null,
+      creada: this.reloj().toISOString(),
+    };
+
+    await this.almacen.set(`tickets_soporte/${id}`, ticket);
+
+    this.avisarPorCorreo(
+      process.env.SOPORTE_CORREO || null,
+      `Nuevo mensaje de soporte: ${asunto}`,
+      `<p><b>${escaparHtml(perfil.nombre ?? 'Usuario')}</b> (${escaparHtml(perfil.correo ?? '')}) escribió sobre <b>${tema}</b>:</p><p>${escaparHtml(mensaje)}</p>`,
+    );
+
+    return ticket;
+  }
+
+  async misTicketsSoporte(uid) {
+    const datos = (await this.listarTodo('tickets_soporte', 'uid', uid)).sort((a, b) =>
+      String(b.creada || '').localeCompare(String(a.creada || '')),
+    );
+    return { datos };
+  }
+
+  async listarTicketsSoporteAdmin(estado = 'abierto') {
+    exigir(['abierto', 'atendido'].includes(estado), 'Estado no válido.');
+    const datos = (await this.listarTodo('tickets_soporte', 'estado', estado)).sort(
+      (a, b) => String(b.creada || '').localeCompare(String(a.creada || '')),
+    );
+    return { datos };
+  }
+
+  /** El administrador responde: el usuario recibe la respuesta como alerta. */
+  async responderTicketSoporteAdmin(admin, id, datos = {}) {
+    const respuesta = texto(datos.respuesta, 'Respuesta', 5, 1000);
+    const ahoraIso = this.reloj().toISOString();
+
+    const ticket = await this.almacen.atomic(async (t) => {
+      const actual = await t.get(`tickets_soporte/${id}`);
+      exigir(actual, 'El mensaje no existe.', 404);
+      exigir(actual.estado === 'abierto', 'Este mensaje ya fue respondido.', 409);
+
+      t.set(`tickets_soporte/${id}`, {
+        ...actual,
+        estado: 'atendido',
+        respuesta,
+        atendidoPor: admin.uid,
+        atendidoEn: ahoraIso,
+      });
+      return actual;
+    });
+
+    const aviso = this.crearAvisoAdmin(
+      ticket.uid,
+      `Respuesta de soporte: ${ticket.asunto}`,
+      respuesta,
+    );
+    await this.almacen.set(aviso.ruta, aviso.datos);
+
+    this.avisarPorCorreo(
+      ticket.correo,
+      `Respuesta a tu mensaje: ${ticket.asunto}`,
+      `<p>Hola ${escaparHtml(ticket.nombre || '')},</p><p>${escaparHtml(respuesta)}</p><p>— Equipo de Helpi</p>`,
+    );
+
+    await this.registrarAccionAdmin(admin, 'ticket_atendido', 'soporte', id, {
+      nombre: ticket.nombre ?? null,
+      asunto: ticket.asunto,
+    });
+
+    return { correcto: true };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Billetera
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Escribe en la transacción el nuevo saldo y el movimiento.
+   * `disponible`, `retenido` y `comisiones` son variaciones en centavos.
+   */
+  registrarMovimientoBilletera(transaccion, billetera, cambio) {
+    const nuevoDisponible =
+      (billetera.disponibleCentavos ?? 0) + (cambio.disponible ?? 0);
+    const nuevoRetenido = Math.max(
+      0,
+      (billetera.retenidoCentavos ?? 0) + (cambio.retenido ?? 0),
+    );
+
+    const actualizada = {
+      ...billetera,
+      disponibleCentavos: nuevoDisponible,
+      retenidoCentavos: nuevoRetenido,
+      totalRecargadoCentavos:
+        (billetera.totalRecargadoCentavos ?? 0) + (cambio.recargado ?? 0),
+      totalComisionesCentavos:
+        (billetera.totalComisionesCentavos ?? 0) + (cambio.comisiones ?? 0),
+      actualizada: cambio.ahoraIso,
+    };
+
+    const id = cambio.idMovimiento ?? randomUUID();
+
+    transaccion.set(`billeteras/${billetera.uid}`, actualizada);
+    transaccion.set(`movimientos_billetera/${id}`, {
+      id,
+      uid: billetera.uid,
+      tipo: cambio.tipo,
+      montoCentavos: cambio.montoCentavos,
+      descripcion: cambio.descripcion,
+      solicitudId: cambio.solicitud?.id ?? null,
+      servicioTitulo: cambio.solicitud?.titulo ?? null,
+      disponibleDespuesCentavos: nuevoDisponible,
+      retenidoDespuesCentavos: nuevoRetenido,
+      // Datos para el comprobante.
+      referencia: cambio.referencia ?? id,
+      autorizacion: cambio.autorizacion ?? null,
+      medioPago: cambio.medioPago ?? null,
+      creada: cambio.ahoraIso,
+    });
+
+    return actualizada;
+  }
+
+  /**
+   * Devuelve al prestador la comisión retenida de una solicitud que se
+   * cancela o elimina por fuera del flujo normal (administrador, cuentas
+   * eliminadas). No hace nada si no hay retención pendiente.
+   */
+  async liberarComisionSiCorresponde(identificador, razon) {
+    return this.almacen.atomic(async (transaccion) => {
+      const solicitud = await transaccion.get(`solicitudes/${identificador}`);
+
+      if (
+        !solicitud ||
+        solicitud.comisionEstado !== 'retenida' ||
+        !solicitud.comisionPrestadorUid ||
+        !(solicitud.comisionRetenidaCentavos > 0)
+      ) {
+        return false;
+      }
+
+      const billetera =
+        (await transaccion.get(
+          `billeteras/${solicitud.comisionPrestadorUid}`,
+        )) ?? billeteraVacia(solicitud.comisionPrestadorUid);
+      const ahoraIso = this.reloj().toISOString();
+      const retenido = solicitud.comisionRetenidaCentavos;
+
+      this.registrarMovimientoBilletera(transaccion, billetera, {
+        tipo: 'retencion_liberada',
+        disponible: retenido,
+        retenido: -retenido,
+        montoCentavos: retenido,
+        solicitud,
+        descripcion: `Devolución de lo retenido: ${razon}`,
+        ahoraIso,
+      });
+
+      transaccion.set(`solicitudes/${identificador}`, {
+        ...solicitud,
+        comisionEstado: 'liberada',
+      });
+
+      return true;
+    });
+  }
+
+  /** Saldo, últimos movimientos y recargas pendientes del usuario. */
+  async obtenerBilletera(uid) {
+    const billetera =
+      (await this.almacen.get(`billeteras/${uid}`)) ?? billeteraVacia(uid);
+
+    const movimientos = (await this.listarTodo('movimientos_billetera', 'uid', uid))
+      .sort((a, b) => String(b.creada || '').localeCompare(String(a.creada || '')))
+      .slice(0, 50);
+
+    const recargas = await this.listarTodo('recargas', 'uid', uid);
+
+    return {
+      disponibleCentavos: billetera.disponibleCentavos ?? 0,
+      retenidoCentavos: billetera.retenidoCentavos ?? 0,
+      totalRecargadoCentavos: billetera.totalRecargadoCentavos ?? 0,
+      totalComisionesCentavos: billetera.totalComisionesCentavos ?? 0,
+      comisionPorcentaje: (await this.configuracion()).comisionPorcentaje,
+      recargaMinimaCentavos: RECARGA_MINIMA_CENTAVOS,
+      recargaMaximaCentavos: RECARGA_MAXIMA_CENTAVOS,
+      recargasPendientes: recargas.filter((r) => r.estado === 'pendiente').length,
+      movimientos,
+    };
+  }
+
+  /**
+   * Prepara un cobro en Payphone para recargar saldo y devuelve el enlace
+   * del formulario de pago. El saldo se acredita solo cuando Payphone
+   * confirma el pago (ver confirmarRecargaPayphone), nunca antes.
+   */
+  async crearRecarga(
+    uid,
+    montoCentavos,
+    pasarela,
+    { appUrl, servidorUrl, correo } = {},
+  ) {
+    exigir(
+      pasarela,
+      'Los pagos con Payphone no están configurados en el servidor (faltan PAYPHONE_TOKEN y PAYPHONE_STORE_ID).',
+      503,
+    );
+    exigir(
+      Number.isInteger(montoCentavos) &&
+        montoCentavos >= RECARGA_MINIMA_CENTAVOS &&
+        montoCentavos <= RECARGA_MAXIMA_CENTAVOS,
+      `La recarga debe ser entre ${dolares(RECARGA_MINIMA_CENTAVOS)} y ${dolares(RECARGA_MAXIMA_CENTAVOS)}.`,
+    );
+
+    await this.perfil(uid);
+
+    const app = String(appUrl || 'http://localhost:5000').replace(/\/+$/, '');
+    const servidor = String(servidorUrl || 'http://localhost:3000').replace(/\/+$/, '');
+
+    // Identificador único y corto para Payphone (clientTransactionId).
+    const id = `HLP${Date.now().toString(36)}${randomUUID().slice(0, 6)}`.toUpperCase();
+
+    const pago = await pasarela.preparar({
+      clientTransactionId: id,
+      montoCentavos,
+      // Payphone vuelve al servidor, que confirma el pago de inmediato
+      // (Payphone lo revierte si no se confirma en 5 minutos).
+      responseUrl: `${servidor}/api/payphone/respuesta`,
+      cancellationUrl: `${app}/?recarga=cancelada`,
+      referencia: 'Recarga de saldo Helpi',
+      correo: correo ?? null,
+    });
+
+    exigir(pago?.url, 'Payphone no devolvió el enlace de pago.', 502);
+
+    await this.almacen.set(`recargas/${id}`, {
+      id,
+      uid,
+      montoCentavos,
+      pasarela: 'payphone',
+      paymentId: pago.paymentId ?? null,
+      estado: 'pendiente',
+      creada: this.reloj().toISOString(),
+    });
+
+    return { id, url: pago.url, urlApp: pago.urlApp ?? null };
+  }
+
+  /**
+   * Payphone redirige aquí después del pago con `id` (transacción) y
+   * `clientTransactionId`. Se confirma con Payphone y, si está aprobado,
+   * se acredita el saldo. Es idempotente: recargar la página no suma dos veces.
+   */
+  async confirmarRecargaPayphone(idTransaccion, clientTransactionId, pasarela) {
+    const id = String(clientTransactionId || '').trim();
+    const transaccion = Number(idTransaccion);
+
+    if (!pasarela || !id || !Number.isInteger(transaccion) || transaccion <= 0) {
+      return { acreditada: false, motivo: 'datos_invalidos' };
+    }
+
+    const recarga = await this.almacen.get(`recargas/${id}`);
+    if (!recarga) return { acreditada: false, motivo: 'no_existe' };
+    if (recarga.estado === 'acreditada') {
+      return { acreditada: false, motivo: 'ya_acreditada' };
+    }
+
+    const respuesta = await pasarela.confirmar(transaccion, id);
+    const aprobada =
+      respuesta?.statusCode === 3 &&
+      respuesta?.transactionStatus === 'Approved' &&
+      String(respuesta?.clientTransactionId) === id;
+
+    if (!aprobada) {
+      await this.almacen.set(`recargas/${id}`, {
+        ...recarga,
+        estado: 'rechazada',
+        transaccionPayphone: transaccion,
+        mensajePayphone: respuesta?.message ?? respuesta?.transactionStatus ?? null,
+      });
+      return { acreditada: false, motivo: 'no_aprobada' };
+    }
+
+    const monto = Number(respuesta.amount);
+    exigir(
+      Number.isInteger(monto) && monto > 0,
+      'Payphone devolvió un monto no válido.',
+      502,
+    );
+
+    return this.almacen.atomic(async (t) => {
+      const actual = await t.get(`recargas/${id}`);
+      if (actual?.estado === 'acreditada') {
+        return { acreditada: false, motivo: 'ya_acreditada' };
+      }
+
+      const billetera =
+        (await t.get(`billeteras/${recarga.uid}`)) ?? billeteraVacia(recarga.uid);
+      const ahoraIso = this.reloj().toISOString();
+
+      this.registrarMovimientoBilletera(t, billetera, {
+        tipo: 'recarga',
+        idMovimiento: `recarga_${id}`,
+        referencia: id,
+        autorizacion: respuesta.authorizationCode ?? null,
+        medioPago: respuesta.cardBrand
+          ? `${respuesta.cardBrand} •••• ${respuesta.lastDigits ?? ''}`.trim()
+          : 'Payphone',
+        disponible: monto,
+        recargado: monto,
+        montoCentavos: monto,
+        descripcion: `Recarga de saldo con Payphone${
+          respuesta.cardBrand ? ` (${respuesta.cardBrand} ${respuesta.lastDigits ?? ''})`.replace(' )', ')') : ''
+        }`,
+        ahoraIso,
+      });
+
+      t.set(`recargas/${id}`, {
+        ...(actual ?? recarga),
+        estado: 'acreditada',
+        montoPagadoCentavos: monto,
+        transaccionPayphone: transaccion,
+        autorizacion: respuesta.authorizationCode ?? null,
+        acreditadaEn: ahoraIso,
+      });
+
+      return { acreditada: true, montoCentavos: monto };
+    }).then((resultado) => {
+      if (resultado.acreditada) {
+        this.correoAUsuario(
+          recarga.uid,
+          'Comprobante de recarga',
+          `<p>Recargaste <b>${dolares(monto)}</b> a tu saldo de Helpi.</p>` +
+            `<p>N.º de comprobante: ${id}<br>Autorización: ${respuesta.authorizationCode ?? '—'}<br>` +
+            `Medio de pago: ${respuesta.cardBrand ?? 'Payphone'} ${respuesta.lastDigits ?? ''}</p>`,
+        );
+      }
+      return resultado;
+    });
+  }
+
+  /**
+   * Marca como vencidas las recargas que quedaron sin pagar (el formulario de
+   * Payphone vence a los 10 minutos) y devuelve el saldo al día.
+   */
+  async sincronizarRecargas(uid) {
+    const limite = this.reloj().getTime() - 20 * 60 * 1000;
+
+    for (const recarga of await this.listarTodo('recargas', 'uid', uid)) {
+      if (
+        recarga.estado === 'pendiente' &&
+        new Date(recarga.creada).getTime() < limite
+      ) {
+        await this.almacen.set(`recargas/${recarga.id}`, {
+          ...recarga,
+          estado: 'vencida',
+        });
+      }
+    }
+
+    return this.obtenerBilletera(uid);
+  }
+
+  /** El administrador suma o resta saldo (cortesía, corrección, pruebas). */
+  async ajustarSaldoAdmin(admin, uid, datos = {}) {
+    const monto = datos.montoCentavos;
+
+    exigir(
+      Number.isInteger(monto) && monto !== 0 && Math.abs(monto) <= 100000,
+      'Indica un monto distinto de 0 y de hasta USD 1000.00.',
+    );
+
+    const motivo = texto(datos.motivo, 'Motivo', 3, 200);
+    const perfil = await this.almacen.get(`usuarios/${uid}`);
+    exigir(perfil, 'El usuario no existe.', 404);
+
+    const resultado = await this.almacen.atomic(async (transaccion) => {
+      const billetera =
+        (await transaccion.get(`billeteras/${uid}`)) ?? billeteraVacia(uid);
+
+      exigir(
+        (billetera.disponibleCentavos ?? 0) + monto >= 0,
+        'El saldo disponible no puede quedar negativo.',
+        409,
+      );
+
+      return this.registrarMovimientoBilletera(transaccion, billetera, {
+        tipo: 'ajuste_admin',
+        disponible: monto,
+        montoCentavos: monto,
+        descripcion: `Ajuste del administrador: ${motivo}`,
+        ahoraIso: this.reloj().toISOString(),
+      });
+    });
+
+    await this.registrarAccionAdmin(admin, 'saldo_ajustado', 'usuario', uid, {
+      nombre: perfil.nombre ?? null,
+      montoCentavos: monto,
+      motivo,
+    });
+
+    return {
+      correcto: true,
+      disponibleCentavos: resultado.disponibleCentavos,
+    };
+  }
+
+  /** El administrador retira una solicitud (queda Cancelada) y devuelve lo retenido. */
+  async retirarSolicitudAdmin(admin, identificador) {
+    const solicitud = await this.almacen.atomic(async (transaccion) => {
+      const actual = await transaccion.get(`solicitudes/${identificador}`);
+
+      exigir(actual, 'La solicitud no existe.', 404);
+      exigir(
+        !actual.pagoId,
+        'Resuelve el pago antes de retirar la solicitud.',
+        409,
+      );
+
+      transaccion.set(`solicitudes/${identificador}`, {
+        ...actual,
+        estado: 'Cancelada',
+        retiradaPorAdmin: true,
+        historial: conHistorial(actual, {
+          estado: 'Cancelada',
+          accion: 'retirar',
+          por: 'administrador',
+          fecha: this.reloj().toISOString(),
+          motivo: 'Retirada por un administrador',
+        }),
+      });
+
+      return actual;
+    });
+
+    await this.liberarComisionSiCorresponde(
+      identificador,
+      'un administrador retiró la solicitud.',
+    );
+
+    await this.registrarAccionAdmin(admin, 'solicitud_retirada', 'solicitud', identificador, {
+      titulo: solicitud.titulo ?? null,
+    });
+
+    return { correcto: true };
+  }
+
+  // ---------------------------------------------------------------------------
   // Eliminación de usuarios en cascada
   // ---------------------------------------------------------------------------
 
@@ -2432,10 +3385,21 @@ class ServicioHelpi {
           estado: 'Cancelada',
           motivoCancelacion: 'La cuenta del solicitante fue eliminada.',
           solicitanteEliminado: true,
+          historial: conHistorial(solicitud, {
+            estado: 'Cancelada',
+            accion: 'cancelar',
+            por: 'sistema',
+            fecha: ahoraIso,
+            motivo: 'La cuenta del solicitante fue eliminada.',
+          }),
           version: (solicitud.version ?? 1) + 1,
           actualizada: ahoraIso,
         });
         resumen.solicitudesCanceladas += 1;
+        await this.liberarComisionSiCorresponde(
+          id,
+          'la cuenta del solicitante fue eliminada.',
+        );
 
         if (solicitud.prestadorUid && solicitud.prestadorUid !== uid) {
           await this.notificar(
@@ -2470,10 +3434,21 @@ class ServicioHelpi {
           estado: 'Publicada',
           prestadorUid: null,
           finalizacionSolicitada: false,
+          historial: conHistorial(solicitud, {
+            estado: 'Publicada',
+            accion: 'republicar',
+            por: 'sistema',
+            fecha: ahoraIso,
+            motivo: 'El prestador ya no está disponible.',
+          }),
           version: (solicitud.version ?? 1) + 1,
           actualizada: ahoraIso,
         });
         resumen.serviciosRepublicados += 1;
+        await this.liberarComisionSiCorresponde(
+          id,
+          'la cuenta del prestador fue eliminada.',
+        );
 
         if (solicitud.solicitanteUid && solicitud.solicitanteUid !== uid) {
           await this.notificar(
@@ -2646,11 +3621,13 @@ class ServicioHelpi {
       'El número de cédula no es válido.',
     );
 
+    const listaCategorias = (await this.configuracion()).categorias;
+
     exigir(
       Array.isArray(datos.categorias) &&
         datos.categorias.length >= 1 &&
-        datos.categorias.length <= categorias.length &&
-        datos.categorias.every((c) => categorias.includes(c)),
+        datos.categorias.length <= listaCategorias.length &&
+        datos.categorias.every((c) => listaCategorias.includes(c)),
       'Selecciona al menos una categoría válida.',
     );
 
@@ -2885,6 +3862,7 @@ class ServicioHelpi {
           );
 
     await this.almacen.set(aviso.ruta, aviso.datos);
+    this.correoAUsuario(uid, aviso.datos.titulo, `<p>${escaparHtml(aviso.datos.mensaje)}</p>`);
 
     await this.registrarAccionAdmin(
       admin,
@@ -2955,6 +3933,8 @@ class ServicioHelpi {
 
 module.exports = {
   ServicioHelpi,
+  calcularComision,
+  COMISION_PORCENTAJE,
   estaSuspendido,
   esProveedorAprobado,
   puedeSerPrestador,

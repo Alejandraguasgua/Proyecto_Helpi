@@ -50,7 +50,7 @@ class _EstadoPantallaAdmin extends State<PantallaAdmin> {
         }
 
         return DefaultTabController(
-          length: 7,
+          length: 9,
           child: Scaffold(
             appBar: AppBar(
               title: const Text('Panel de administración'),
@@ -85,7 +85,9 @@ class _EstadoPantallaAdmin extends State<PantallaAdmin> {
                   Tab(icon: Icon(Icons.verified_user_outlined), text: 'Verificación'),
                   Tab(icon: Icon(Icons.work_outline), text: 'Solicitudes'),
                   Tab(icon: Icon(Icons.flag_outlined), text: 'Reportes'),
+                  Tab(icon: Icon(Icons.support_agent_outlined), text: 'Soporte'),
                   Tab(icon: Icon(Icons.history), text: 'Historial'),
+                  Tab(icon: Icon(Icons.settings_outlined), text: 'Configuración'),
                 ],
               ),
             ),
@@ -102,7 +104,9 @@ class _EstadoPantallaAdmin extends State<PantallaAdmin> {
                         _ListaVerificacion(repo: _repo),
                         _ListaSolicitudes(repo: _repo),
                         _ListaReportes(repo: _repo),
+                        _ListaSoporte(repo: _repo),
                         _Historial(repo: _repo),
+                        _Configuracion(repo: _repo),
                       ],
                     ),
                   ),
@@ -851,7 +855,214 @@ class _Resumen extends StatelessWidget {
             repo.contar('solicitudes', campo: 'estado', valor: 'Cancelada'),
             Icons.cancel_outlined,
           ),
+          _Finanzas(repo: repo),
         ],
+      ),
+    );
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Estadísticas de dinero (comisiones, recargas, saldos) y servicios por mes
+// -----------------------------------------------------------------------------
+
+class _Finanzas extends StatefulWidget {
+  const _Finanzas({required this.repo});
+
+  final RepositorioAdmin repo;
+
+  @override
+  State<_Finanzas> createState() => _EstadoFinanzas();
+}
+
+class _EstadoFinanzas extends State<_Finanzas> {
+  late Future<Map<String, dynamic>> _futuro = widget.repo.estadisticas();
+
+  static String _usd(Object? centavos) {
+    final valor = centavos is num ? centavos : 0;
+    return 'USD ${(valor / 100).toStringAsFixed(2)}';
+  }
+
+  static const _nombresMes = [
+    'Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun',
+    'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic',
+  ];
+
+  String _mes(String clave) {
+    final partes = clave.split('-');
+    final numero = partes.length == 2 ? int.tryParse(partes[1]) : null;
+    return numero == null ? clave : '${_nombresMes[numero - 1]} ${partes[0].substring(2)}';
+  }
+
+  Widget _cifra(String titulo, String valor, IconData icono) {
+    return SizedBox(
+      width: 200,
+      child: TarjetaHelpi(
+        color: ColoresApp.verdeMenta,
+        child: Column(
+          children: [
+            Icon(icono, color: ColoresApp.verdeAzulado, size: 28),
+            const SizedBox(height: 6),
+            Text(
+              valor,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.w800,
+                color: ColoresApp.azulMarino,
+              ),
+            ),
+            Text(titulo, textAlign: TextAlign.center),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: double.infinity,
+      child: FutureBuilder<Map<String, dynamic>>(
+        future: _futuro,
+        builder: (context, instantanea) {
+          if (instantanea.connectionState != ConnectionState.done) {
+            return const Padding(
+              padding: EdgeInsets.all(16),
+              child: Center(child: CircularProgressIndicator()),
+            );
+          }
+
+          if (instantanea.hasError || instantanea.data == null) {
+            return _MensajeConReintento(
+              mensaje: 'No se pudieron cargar las estadísticas de dinero.',
+              alReintentar: () => setState(
+                () => _futuro = widget.repo.estadisticas(),
+              ),
+            );
+          }
+
+          final datos = instantanea.data!;
+          final totales = datos['totales'] is Map
+              ? Map<String, dynamic>.from(datos['totales'] as Map)
+              : <String, dynamic>{};
+          final porMes = (datos['porMes'] is List ? datos['porMes'] as List : [])
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+          final maximo = porMes.fold<num>(
+            1,
+            (acumulado, m) {
+              final valor = (m['comisionesCentavos'] as num?) ?? 0;
+              return valor > acumulado ? valor : acumulado;
+            },
+          );
+
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  const Text(
+                    'Finanzas',
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w800,
+                      color: ColoresApp.azulMarino,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text('· comisión actual ${datos['comisionPorcentaje'] ?? 13}%'),
+                  const Spacer(),
+                  IconButton(
+                    tooltip: 'Actualizar',
+                    onPressed: () => setState(
+                      () => _futuro = widget.repo.estadisticas(),
+                    ),
+                    icon: const Icon(Icons.refresh),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 14,
+                runSpacing: 14,
+                children: [
+                  _cifra(
+                    'Comisiones cobradas',
+                    _usd(totales['comisionesCobradasCentavos']),
+                    Icons.savings_outlined,
+                  ),
+                  _cifra(
+                    'Recargas (${totales['cantidadRecargas'] ?? 0})',
+                    _usd(totales['recargasCentavos']),
+                    Icons.add_card,
+                  ),
+                  _cifra(
+                    'Saldo de prestadores',
+                    _usd(totales['saldoDisponibleCentavos']),
+                    Icons.account_balance_wallet_outlined,
+                  ),
+                  _cifra(
+                    'Retenido en servicios',
+                    _usd(totales['saldoRetenidoCentavos']),
+                    Icons.lock_clock_outlined,
+                  ),
+                  _cifra(
+                    'Valor de servicios completados',
+                    _usd(totales['valorServiciosCompletadosCentavos']),
+                    Icons.handshake_outlined,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              TarjetaHelpi(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Comisiones cobradas por mes',
+                      style: TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 10),
+                    for (final m in porMes)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Row(
+                          children: [
+                            SizedBox(width: 60, child: Text(_mes('${m['mes']}'))),
+                            Expanded(
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(6),
+                                child: LinearProgressIndicator(
+                                  value: (((m['comisionesCentavos'] as num?) ?? 0) /
+                                          maximo)
+                                      .toDouble(),
+                                  minHeight: 14,
+                                  backgroundColor: const Color(0xFFE2E8F0),
+                                  color: ColoresApp.verdeAzulado,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            SizedBox(
+                              width: 190,
+                              child: Text(
+                                '${_usd(m['comisionesCentavos'])} · '
+                                '${m['serviciosCompletados'] ?? 0} servicio(s)',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -1206,6 +1417,8 @@ class _DetalleUsuario extends StatelessWidget {
               _fila('Suspendido el', _formatoFecha(usuario['suspendidoEn'])),
             ],
             _fila('UID', uid),
+            const SizedBox(height: 12),
+            _SaldoUsuario(repo: repo, uid: uid, nombre: nombre),
             const SizedBox(height: 20),
             const Divider(),
             const SizedBox(height: 12),
@@ -1591,6 +1804,187 @@ class _EstadoListaSolicitudes extends State<_ListaSolicitudes> {
 // Reportes
 // -----------------------------------------------------------------------------
 
+// -----------------------------------------------------------------------------
+// Soporte
+// -----------------------------------------------------------------------------
+
+class _ListaSoporte extends StatefulWidget {
+  const _ListaSoporte({required this.repo});
+
+  final RepositorioAdmin repo;
+
+  @override
+  State<_ListaSoporte> createState() => _EstadoListaSoporte();
+}
+
+class _EstadoListaSoporte extends State<_ListaSoporte> {
+  static const _estados = {'abierto': 'Pendientes', 'atendido': 'Respondidos'};
+  static const _temas = {
+    'cuenta': 'Cuenta',
+    'pagos': 'Pagos y saldo',
+    'servicio': 'Servicio',
+    'seguridad': 'Seguridad',
+    'otro': 'Otro',
+  };
+
+  String _estado = 'abierto';
+  late Future<List<Map<String, dynamic>>> _futuro = widget.repo.mensajesSoporte(
+    estado: _estado,
+  );
+
+  void _recargar() {
+    setState(() => _futuro = widget.repo.mensajesSoporte(estado: _estado));
+  }
+
+  Future<void> _responder(Map<String, dynamic> ticket) async {
+    final respuesta = await _pedirTexto(
+      context,
+      titulo: 'Responder a ${ticket['nombre'] ?? 'el usuario'}',
+      descripcion: 'Le llegará como alerta en Helpi (y por correo si está configurado).',
+      etiqueta: 'Respuesta',
+      accion: 'Enviar',
+      obligatorio: true,
+      minimo: 5,
+    );
+    if (respuesta == null || respuesta.trim().isEmpty) return;
+
+    try {
+      await widget.repo.responderSoporte('${ticket['id']}', respuesta);
+      if (!mounted) return;
+      aviso(context, 'Respuesta enviada.');
+      _recargar();
+    } catch (error) {
+      if (mounted) aviso(context, _mensajeError(error));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final entrada in _estados.entries)
+                      ChoiceChip(
+                        label: Text(entrada.value),
+                        selected: _estado == entrada.key,
+                        selectedColor: ColoresApp.verdeMenta,
+                        onSelected: (_) {
+                          _estado = entrada.key;
+                          _recargar();
+                        },
+                      ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Actualizar',
+                onPressed: _recargar,
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: FutureBuilder<List<Map<String, dynamic>>>(
+            future: _futuro,
+            builder: (context, instantanea) {
+              if (instantanea.connectionState != ConnectionState.done) {
+                return const Center(child: CircularProgressIndicator());
+              }
+
+              if (instantanea.hasError) {
+                return _MensajeConReintento(
+                  mensaje: _mensajeError(instantanea.error!),
+                  alReintentar: _recargar,
+                );
+              }
+
+              final lista = instantanea.data ?? [];
+
+              if (lista.isEmpty) {
+                return Center(
+                  child: Text(
+                    'No hay mensajes ${_estados[_estado]!.toLowerCase()}.',
+                  ),
+                );
+              }
+
+              return ListView.builder(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                itemCount: lista.length,
+                itemBuilder: (context, indice) {
+                  final t = lista[indice];
+                  final atendido = t['estado'] == 'atendido';
+
+                  return Card(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${t['asunto'] ?? ''}',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 15,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${t['nombre'] ?? 'Usuario'} · ${t['correo'] ?? ''} · '
+                            '${_temas[t['tema']] ?? 'Otro'} · ${_formatoFecha(t['creada'])}',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: ColoresApp.grisOscuro,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          SelectableText('${t['mensaje'] ?? ''}'),
+                          if (atendido) ...[
+                            const SizedBox(height: 10),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: ColoresApp.verdeMenta,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                'Respuesta (${_formatoFecha(t['atendidoEn'])}): '
+                                '${t['respuesta'] ?? ''}',
+                              ),
+                            ),
+                          ] else
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: FilledButton.icon(
+                                onPressed: () => _responder(t),
+                                icon: const Icon(Icons.reply, size: 18),
+                                label: const Text('Responder'),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _ListaReportes extends StatefulWidget {
   const _ListaReportes({required this.repo});
 
@@ -1842,6 +2236,12 @@ class _EstadoHistorial extends State<_Historial> {
         return Icons.gpp_bad_outlined;
       case 'usuario_eliminado':
         return Icons.person_remove_outlined;
+      case 'saldo_ajustado':
+        return Icons.account_balance_wallet_outlined;
+      case 'configuracion_actualizada':
+        return Icons.settings_outlined;
+      case 'ticket_atendido':
+        return Icons.support_agent;
       default:
         return Icons.history;
     }
@@ -1885,6 +2285,17 @@ class _EstadoHistorial extends State<_Historial> {
         return 'Quitó la verificación de proveedor a $nombre$conMotivo';
       case 'usuario_eliminado':
         return 'Eliminó al usuario $nombre y todos sus datos$conMotivo';
+      case 'configuracion_actualizada':
+        return 'Cambió la configuración (categorías o comisión)';
+      case 'ticket_atendido':
+        return 'Atendió un mensaje de soporte';
+      case 'saldo_ajustado':
+        {
+          final centavos = (detalle['montoCentavos'] as num?) ?? 0;
+          return '${centavos >= 0 ? 'Sumó' : 'Restó'} '
+              'USD ${(centavos.abs() / 100).toStringAsFixed(2)} al saldo de '
+              '$nombre$conMotivo';
+        }
       default:
         return '${a['accion'] ?? 'Acción'}';
     }
@@ -2588,6 +2999,407 @@ class _EstadoPantallaRevisionProveedor
           ),
         ),
       ),
+    );
+  }
+}
+
+
+// -----------------------------------------------------------------------------
+// Saldo del usuario (billetera) en su ficha
+// -----------------------------------------------------------------------------
+
+class _SaldoUsuario extends StatefulWidget {
+  const _SaldoUsuario({
+    required this.repo,
+    required this.uid,
+    required this.nombre,
+  });
+
+  final RepositorioAdmin repo;
+  final String uid;
+  final String nombre;
+
+  @override
+  State<_SaldoUsuario> createState() => _EstadoSaldoUsuario();
+}
+
+class _EstadoSaldoUsuario extends State<_SaldoUsuario> {
+  late Future<Map<String, dynamic>> _futuro = widget.repo.billeteraDe(widget.uid);
+
+  static String _dolares(Object? centavos) {
+    final valor = centavos is num ? centavos : 0;
+    return 'USD ${(valor / 100).toStringAsFixed(2)}';
+  }
+
+  Future<void> _ajustar() async {
+    final controladorMonto = TextEditingController();
+    final controladorMotivo = TextEditingController();
+    var sumar = true;
+
+    final resultado = await showDialog<(int, String)>(
+      context: context,
+      builder: (dialogo) => StatefulBuilder(
+        builder: (dialogo, actualizar) {
+          final dolares = double.tryParse(
+            controladorMonto.text.trim().replaceAll(',', '.'),
+          );
+          final centavos = dolares == null ? 0 : (dolares * 100).round();
+          final valido = centavos > 0 &&
+              centavos <= 100000 &&
+              controladorMotivo.text.trim().length >= 3;
+
+          return AlertDialog(
+            title: Text('Ajustar saldo de ${widget.nombre}'),
+            content: SizedBox(
+              width: 400,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SegmentedButton<bool>(
+                    segments: const [
+                      ButtonSegment(
+                        value: true,
+                        label: Text('Sumar'),
+                        icon: Icon(Icons.add),
+                      ),
+                      ButtonSegment(
+                        value: false,
+                        label: Text('Restar'),
+                        icon: Icon(Icons.remove),
+                      ),
+                    ],
+                    selected: {sumar},
+                    onSelectionChanged: (valor) =>
+                        actualizar(() => sumar = valor.first),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: controladorMonto,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'Monto',
+                      prefixText: 'USD ',
+                    ),
+                    onChanged: (_) => actualizar(() {}),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: controladorMotivo,
+                    maxLength: 200,
+                    decoration: const InputDecoration(
+                      labelText: 'Motivo',
+                      hintText: 'Ej. Saldo de cortesía para pruebas',
+                    ),
+                    onChanged: (_) => actualizar(() {}),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogo),
+                child: const Text('Volver'),
+              ),
+              FilledButton(
+                onPressed: valido
+                    ? () => Navigator.pop(dialogo, (
+                        sumar ? centavos : -centavos,
+                        controladorMotivo.text.trim(),
+                      ))
+                    : null,
+                child: const Text('Guardar'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (resultado == null || !mounted) return;
+
+    try {
+      await widget.repo.ajustarSaldo(widget.uid, resultado.$1, resultado.$2);
+      if (!mounted) return;
+      aviso(context, 'Saldo actualizado.');
+      setState(() => _futuro = widget.repo.billeteraDe(widget.uid));
+    } catch (error) {
+      if (mounted) aviso(context, _mensajeError(error));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TarjetaHelpi(
+      color: ColoresApp.verdeMenta,
+      child: FutureBuilder<Map<String, dynamic>>(
+        future: _futuro,
+        builder: (context, instantanea) {
+          final datos = instantanea.data;
+
+          return Row(
+            children: [
+              const Icon(
+                Icons.account_balance_wallet_outlined,
+                color: ColoresApp.verdeAzulado,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: instantanea.connectionState != ConnectionState.done
+                    ? const Text('Cargando saldo…')
+                    : instantanea.hasError || datos == null
+                    ? const Text('No se pudo cargar el saldo.')
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Saldo: ${_dolares(datos['disponibleCentavos'])}',
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          Text(
+                            'Retenido: ${_dolares(datos['retenidoCentavos'])} · '
+                            'Comisiones pagadas: ${_dolares(datos['totalComisionesCentavos'])}',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ],
+                      ),
+              ),
+              TextButton(
+                onPressed: _ajustar,
+                child: const Text('Ajustar'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+
+// -----------------------------------------------------------------------------
+// Configuración: categorías de servicios y % de comisión
+// -----------------------------------------------------------------------------
+
+class _Configuracion extends StatefulWidget {
+  const _Configuracion({required this.repo});
+
+  final RepositorioAdmin repo;
+
+  @override
+  State<_Configuracion> createState() => _EstadoConfiguracion();
+}
+
+class _EstadoConfiguracion extends State<_Configuracion> {
+  final _nuevaCategoria = TextEditingController();
+  final _comision = TextEditingController();
+
+  List<String> _categorias = [];
+  bool _cargando = true;
+  bool _guardando = false;
+  Object? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _cargar();
+  }
+
+  @override
+  void dispose() {
+    _nuevaCategoria.dispose();
+    _comision.dispose();
+    super.dispose();
+  }
+
+  Future<void> _cargar() async {
+    setState(() {
+      _cargando = true;
+      _error = null;
+    });
+
+    try {
+      final datos = await widget.repo.configuracion();
+      if (!mounted) return;
+      setState(() {
+        _categorias = (datos['categorias'] is List ? datos['categorias'] as List : [])
+            .map((e) => '$e')
+            .toList();
+        _comision.text = '${datos['comisionPorcentaje'] ?? 13}';
+      });
+    } catch (error) {
+      if (mounted) setState(() => _error = error);
+    } finally {
+      if (mounted) setState(() => _cargando = false);
+    }
+  }
+
+  void _agregar() {
+    final nombre = _nuevaCategoria.text.trim();
+    if (nombre.length < 2) return;
+
+    if (_categorias.any((c) => c.toLowerCase() == nombre.toLowerCase())) {
+      aviso(context, 'Esa categoría ya existe.');
+      return;
+    }
+
+    setState(() {
+      _categorias = [..._categorias, nombre];
+      _nuevaCategoria.clear();
+    });
+  }
+
+  Future<void> _guardar() async {
+    final porcentaje = num.tryParse(_comision.text.trim().replaceAll(',', '.'));
+
+    if (porcentaje == null || porcentaje < 0 || porcentaje > 50) {
+      aviso(context, 'La comisión debe ser un número entre 0 y 50.');
+      return;
+    }
+    if (_categorias.isEmpty) {
+      aviso(context, 'Debe haber al menos una categoría.');
+      return;
+    }
+
+    final ok = await _confirmar(
+      context,
+      titulo: 'Guardar configuración',
+      mensaje:
+          'La comisión de $porcentaje% se aplicará a las solicitudes que se '
+          'acepten desde ahora (las ya aceptadas mantienen lo retenido). '
+          'Las categorías nuevas aparecerán en la app al volver a abrirla.',
+      accion: 'Guardar',
+    );
+    if (!ok || !mounted) return;
+
+    setState(() => _guardando = true);
+
+    try {
+      await widget.repo.guardarConfiguracion(
+        categorias: _categorias,
+        comisionPorcentaje: porcentaje,
+      );
+      if (mounted) aviso(context, 'Configuración guardada.');
+    } catch (error) {
+      if (mounted) aviso(context, _mensajeError(error));
+    } finally {
+      if (mounted) setState(() => _guardando = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_cargando) return const Center(child: CircularProgressIndicator());
+
+    if (_error != null) {
+      return _MensajeConReintento(
+        mensaje: _mensajeError(_error!),
+        alReintentar: _cargar,
+      );
+    }
+
+    return ListView(
+      padding: const EdgeInsets.all(20),
+      children: [
+        TarjetaHelpi(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Comisión por servicio',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Porcentaje del valor del servicio que se retiene al prestador '
+                'al aceptar y se cobra al completarse.',
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: 180,
+                child: TextField(
+                  controller: _comision,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(
+                    labelText: 'Comisión',
+                    suffixText: '%',
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        TarjetaHelpi(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Categorías de servicios',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Son las que aparecen al publicar una solicitud, en los filtros y '
+                'al pedir ser proveedor. Las solicitudes antiguas conservan su categoría.',
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final categoria in _categorias)
+                    InputChip(
+                      label: Text(categoria),
+                      onDeleted: _categorias.length <= 1
+                          ? null
+                          : () => setState(
+                              () => _categorias = _categorias
+                                  .where((c) => c != categoria)
+                                  .toList(),
+                            ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _nuevaCategoria,
+                      maxLength: 40,
+                      decoration: const InputDecoration(
+                        labelText: 'Nueva categoría',
+                        hintText: 'Ej. Jardinería',
+                      ),
+                      onSubmitted: (_) => _agregar(),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: _agregar,
+                    icon: const Icon(Icons.add),
+                    label: const Text('Agregar'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        Align(
+          alignment: Alignment.centerRight,
+          child: FilledButton.icon(
+            onPressed: _guardando ? null : _guardar,
+            icon: const Icon(Icons.save_outlined),
+            label: const Text('Guardar cambios'),
+          ),
+        ),
+      ],
     );
   }
 }

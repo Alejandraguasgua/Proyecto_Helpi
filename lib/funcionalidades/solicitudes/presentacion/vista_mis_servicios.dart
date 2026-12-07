@@ -9,6 +9,7 @@ import '../../registro/datos/repositorio_perfil.dart';
 import '../../terminos/presentacion/pantalla_terminos.dart';
 import '../datos/repositorio_solicitudes.dart';
 import 'pantalla_detalle_servicio.dart';
+import '../../../nucleo/servicios/catalogo_categorias.dart';
 
 class VistaMisServicios extends StatefulWidget {
   const VistaMisServicios({
@@ -40,15 +41,7 @@ class _EstadoVistaMisServicios extends State<VistaMisServicios> {
     'Cancelada',
   ];
 
-  static const _categorias = [
-    'Todas',
-    'Soporte técnico',
-    'Tutorías',
-    'Reparaciones',
-    'Hogar',
-    'Mascotas',
-    'Mudanzas',
-  ];
+  static List<String> get _categorias => CatalogoCategorias.conTodas;
 
   late bool _modoPrestador;
   String _filtroEstado = 'Todas';

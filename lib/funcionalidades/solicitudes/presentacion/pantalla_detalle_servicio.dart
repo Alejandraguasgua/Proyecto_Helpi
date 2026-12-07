@@ -2,6 +2,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
 import '../../../nucleo/componentes/componentes_helpi.dart';
+import '../../../nucleo/servicios/rutas_mapa.dart';
 import '../../../nucleo/tema/colores_app.dart';
 import '../../inicio/presentacion/pantalla_perfil_prestador.dart';
 import '../datos/repositorio_solicitudes.dart';
@@ -701,6 +702,151 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
     );
   }
 
+  /// Línea de tiempo con cada cambio de la solicitud (quién y cuándo).
+  Widget _historialEventos(List historial) {
+    final eventos = historial
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList()
+        .reversed
+        .toList();
+
+    String titulo(Map<String, dynamic> e) {
+      switch (e['accion']) {
+        case 'publicar':
+          return 'Solicitud publicada';
+        case 'editar':
+          return 'Solicitud editada';
+        case 'aceptar':
+          return 'Aceptada por el prestador';
+        case 'iniciar':
+          return 'Servicio iniciado';
+        case 'finalizar':
+          return 'El prestador indicó que terminó';
+        case 'confirmar':
+          return 'Finalización confirmada';
+        case 'cancelar':
+          return 'Servicio cancelado';
+        case 'retirar':
+          return 'Retirada por un administrador';
+        case 'republicar':
+          return 'Publicada de nuevo';
+        default:
+          return '${e['estado'] ?? 'Cambio'}';
+      }
+    }
+
+    IconData icono(Map<String, dynamic> e) {
+      switch (e['accion']) {
+        case 'publicar':
+        case 'republicar':
+          return Icons.campaign_outlined;
+        case 'editar':
+          return Icons.edit_outlined;
+        case 'aceptar':
+          return Icons.handshake_outlined;
+        case 'iniciar':
+          return Icons.play_circle_outline;
+        case 'finalizar':
+          return Icons.flag_outlined;
+        case 'confirmar':
+          return Icons.verified_outlined;
+        case 'cancelar':
+        case 'retirar':
+          return Icons.cancel_outlined;
+        default:
+          return Icons.history;
+      }
+    }
+
+    String quien(Object? por) {
+      switch (por) {
+        case 'prestador':
+          return 'Prestador';
+        case 'solicitante':
+          return 'Solicitante';
+        case 'administrador':
+          return 'Administrador';
+        case 'sistema':
+          return 'Helpi';
+        default:
+          return '';
+      }
+    }
+
+    return TarjetaHelpi(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Historial del servicio',
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w800,
+              color: ColoresApp.azulMarino,
+            ),
+          ),
+          const SizedBox(height: 10),
+          for (var i = 0; i < eventos.length; i++)
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Column(
+                  children: [
+                    CircleAvatar(
+                      radius: 14,
+                      backgroundColor: ColoresApp.verdeMenta,
+                      child: Icon(
+                        icono(eventos[i]),
+                        size: 16,
+                        color: ColoresApp.verdeAzulado,
+                      ),
+                    ),
+                    if (i < eventos.length - 1)
+                      Container(
+                        width: 2,
+                        height: 26,
+                        color: const Color(0xFFE2E8F0),
+                      ),
+                  ],
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 4, bottom: 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          titulo(eventos[i]),
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        Text(
+                          [
+                            _fecha(eventos[i]['fecha']),
+                            quien(eventos[i]['por']),
+                          ].where((t) => t.isNotEmpty).join(' · '),
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: ColoresApp.grisOscuro,
+                          ),
+                        ),
+                        if ((eventos[i]['motivo'] ?? '').toString().isNotEmpty)
+                          Text(
+                            'Motivo: ${eventos[i]['motivo']}',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _timeline(String estado) {
     const etapas = [
       {'titulo': 'Publicada', 'subtitulo': 'Solicitud disponible'},
@@ -945,6 +1091,20 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
                         ],
                       ),
                     ),
+                    // Ruta dentro de la app para quien atiende el servicio.
+                    if (esPrestador || !esParticipante)
+                      if (RutasMapa.coordenadas(servicio['ubicacion'])
+                          case final punto?)
+                        TextButton.icon(
+                          onPressed: () => RutasMapa.abrirComoLlegar(
+                            context,
+                            latitud: punto.latitud,
+                            longitud: punto.longitud,
+                            titulo: '${servicio['titulo'] ?? 'Cómo llegar'}',
+                          ),
+                          icon: const Icon(Icons.directions_outlined, size: 18),
+                          label: const Text('Cómo llegar'),
+                        ),
                   ],
                 ),
                 const Padding(
@@ -1057,6 +1217,12 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
             ),
           ] else ...[
             _timeline(estado),
+          ],
+
+          if (servicio['historial'] is List &&
+              (servicio['historial'] as List).isNotEmpty) ...[
+            const SizedBox(height: 20),
+            _historialEventos(servicio['historial'] as List),
           ],
 
           const SizedBox(height: 24),

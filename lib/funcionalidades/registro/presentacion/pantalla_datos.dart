@@ -6,6 +6,7 @@ import '../../../nucleo/componentes/componentes_helpi.dart';
 import '../../../nucleo/tema/colores_app.dart';
 import '../../bienvenida/presentacion/pantalla_bienvenida.dart';
 import 'pantalla_personalizar.dart';
+import '../../../nucleo/servicios/catalogo_categorias.dart';
 
 class PantallaDatos extends StatefulWidget {
   const PantallaDatos({super.key, this.rol = 'solicitante'});
@@ -30,14 +31,7 @@ class _EstadoPantallaDatos extends State<PantallaDatos> {
 
   final Set<String> _categoriasSeleccionadas = {};
 
-  final _categorias = const [
-    'Soporte técnico',
-    'Tutorías',
-    'Reparaciones',
-    'Hogar',
-    'Mascotas',
-    'Mudanzas',
-  ];
+  List<String> get _categorias => CatalogoCategorias.lista;
 
   bool get _esPrestador => widget.rol == 'prestador';
 

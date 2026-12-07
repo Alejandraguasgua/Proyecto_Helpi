@@ -3,7 +3,11 @@ import 'dart:convert';
 
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'servicio_notificaciones.dart';
 
 class ErrorApiHelpi implements Exception {
   const ErrorApiHelpi({
@@ -32,6 +36,101 @@ class ClienteApi {
     defaultValue: 'https://servidor-helpi.onrender.com/api',
   );
 
+  // ---------------------------------------------------------------------------
+  // Modo sin conexión
+  //
+  // Cada respuesta correcta de un GET se guarda en el dispositivo
+  // (shared_preferences), separada por usuario. Si luego no hay internet o el
+  // servidor no responde, se devuelve la última copia guardada con
+  // `_sinConexion: true`, y se avisa una vez con una barra inferior.
+  // Las acciones (POST, PATCH, DELETE) necesitan conexión.
+  // ---------------------------------------------------------------------------
+
+  static const _prefijoCache = 'helpi_cache_api|';
+  static const _maximoBytesCache = 300 * 1024;
+  static bool _avisoSinConexionMostrado = false;
+
+  static String _claveCache(String uid, String ruta, Map<String, String>? consulta) {
+    final parametros = (consulta?.entries.toList() ?? [])
+      ..sort((a, b) => a.key.compareTo(b.key));
+    final textoConsulta = parametros.map((e) => '${e.key}=${e.value}').join('&');
+    return '$_prefijoCache$uid|$ruta?$textoConsulta';
+  }
+
+  static Future<void> _guardarCache(String clave, String cuerpo) async {
+    if (cuerpo.length > _maximoBytesCache) return;
+    try {
+      final preferencias = await SharedPreferences.getInstance();
+      await preferencias.setString(
+        clave,
+        jsonEncode({'guardado': DateTime.now().toIso8601String(), 'cuerpo': cuerpo}),
+      );
+    } catch (_) {
+      // El almacenamiento local es opcional.
+    }
+  }
+
+  static Future<Map<String, dynamic>?> _leerCache(String clave) async {
+    try {
+      final preferencias = await SharedPreferences.getInstance();
+      final texto = preferencias.getString(clave);
+      if (texto == null) return null;
+
+      final envoltura = jsonDecode(texto) as Map<String, dynamic>;
+      final contenido = jsonDecode(envoltura['cuerpo'] as String);
+      if (contenido is! Map<String, dynamic>) return null;
+
+      return {
+        ...contenido,
+        '_sinConexion': true,
+        '_guardadoEn': envoltura['guardado'],
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Borra las copias locales (por ejemplo, al cerrar sesión).
+  static Future<void> limpiarCache() async {
+    try {
+      final preferencias = await SharedPreferences.getInstance();
+      for (final clave in preferencias.getKeys().toList()) {
+        if (clave.startsWith(_prefijoCache)) await preferencias.remove(clave);
+      }
+    } catch (_) {}
+  }
+
+  static void _avisarSinConexion() {
+    if (_avisoSinConexionMostrado) return;
+    _avisoSinConexionMostrado = true;
+
+    ServicioNotificaciones.mensajes.currentState?.showSnackBar(
+      const SnackBar(
+        duration: Duration(seconds: 6),
+        content: Text(
+          'Sin conexión: estás viendo la última información guardada. '
+          'Las acciones se podrán hacer cuando vuelva la conexión.',
+        ),
+      ),
+    );
+  }
+
+  /// Si es un GET con copia guardada, la devuelve; si no, lanza el error.
+  Future<Map<String, dynamic>> _respaldoSinConexion(
+    String metodo,
+    String? claveCache,
+    ErrorApiHelpi error,
+  ) async {
+    if (metodo == 'GET' && claveCache != null) {
+      final guardado = await _leerCache(claveCache);
+      if (guardado != null) {
+        _avisarSinConexion();
+        return guardado;
+      }
+    }
+    throw error;
+  }
+
   Future<Map<String, dynamic>> enviar(
     String metodo,
     String ruta, {
@@ -47,7 +146,19 @@ class ClienteApi {
       );
     }
 
-    final token = await usuario.getIdToken();
+    String? token;
+    try {
+      token = await usuario.getIdToken();
+    } catch (_) {
+      // Sin internet Firebase no puede renovar la sesión: usa la copia guardada.
+      return await _respaldoSinConexion(
+        metodo,
+        metodo == 'GET' ? _claveCache(usuario.uid, ruta, consulta) : null,
+        const ErrorApiHelpi(
+          mensaje: 'Sin conexión a internet. Revisa tu conexión y pulsa Reintentar.',
+        ),
+      );
+    }
 
     if (token == null || token.isEmpty) {
       throw const ErrorApiHelpi(
@@ -57,6 +168,9 @@ class ClienteApi {
     }
 
     final uri = Uri.parse('$base$ruta').replace(queryParameters: consulta);
+    final claveCache = metodo == 'GET'
+        ? _claveCache(usuario.uid, ruta, consulta)
+        : null;
 
     final cliente = http.Client();
 
@@ -127,22 +241,36 @@ class ClienteApi {
         );
       }
 
+      // Volvió la conexión: se puede avisar de nuevo la próxima vez que se pierda.
+      _avisoSinConexionMostrado = false;
+      if (claveCache != null) {
+        unawaited(_guardarCache(claveCache, respuesta.body));
+      }
+
       return contenido;
     } on TimeoutException {
       debugPrint('[ClienteApi] Tiempo agotado en $metodo $ruta');
-      throw ErrorApiHelpi(
-        mensaje:
-            'El servidor tardó demasiado en responder. '
-            'Revisa tu conexión y pulsa Reintentar.',
-        ruta: ruta,
+      return await _respaldoSinConexion(
+        metodo,
+        claveCache,
+        ErrorApiHelpi(
+          mensaje:
+              'El servidor tardó demasiado en responder. '
+              'Revisa tu conexión y pulsa Reintentar.',
+          ruta: ruta,
+        ),
       );
     } on http.ClientException {
       debugPrint('[ClienteApi] Fallo de red al conectar con $base$ruta');
-      throw ErrorApiHelpi(
-        mensaje:
-            'No se pudo conectar con el servidor de Helpi ($base). '
-            'Comprueba que el servidor esté ejecutándose y pulsa Reintentar.',
-        ruta: ruta,
+      return await _respaldoSinConexion(
+        metodo,
+        claveCache,
+        ErrorApiHelpi(
+          mensaje:
+              'No se pudo conectar con el servidor de Helpi ($base). '
+              'Comprueba que el servidor esté ejecutándose y pulsa Reintentar.',
+          ruta: ruta,
+        ),
       );
     } finally {
       cliente.close();

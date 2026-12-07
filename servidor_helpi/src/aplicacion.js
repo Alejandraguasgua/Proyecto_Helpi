@@ -14,10 +14,21 @@ const {
 } = require('./dominio');
 
 const integraciones = require('./integraciones');
+const { crearPasarelaPayphone } = require('./pagos_payphone');
+const { crearCorreo, crearSms } = require('./mensajeria');
+const { crearRuteador } = require('./rutas');
 
-function crearAplicacion({ almacen, auth, db }) {
+function crearAplicacion({
+  almacen,
+  auth,
+  db,
+  pasarela = crearPasarelaPayphone(),
+  correo = crearCorreo(),
+  sms = crearSms(),
+  ruteador = crearRuteador(),
+}) {
   const aplicacion = express();
-  const servicio = new ServicioHelpi(almacen);
+  const servicio = new ServicioHelpi(almacen, undefined, { correo, sms });
 
   aplicacion.disable('x-powered-by');
 
@@ -58,6 +69,30 @@ function crearAplicacion({ almacen, auth, db }) {
     }
 
     siguiente();
+  });
+
+  // Payphone vuelve aquí después del pago (sin iniciar sesión). Se confirma
+  // el pago con Payphone de inmediato y se devuelve al usuario a la app.
+  aplicacion.get('/api/payphone/respuesta', async (solicitud, respuesta) => {
+    const app = (process.env.APP_URL || 'http://localhost:5000').replace(/\/+$/, '');
+
+    try {
+      const resultado = await servicio.confirmarRecargaPayphone(
+        solicitud.query.id,
+        solicitud.query.clientTransactionId,
+        pasarela,
+      );
+
+      const estado =
+        resultado.acreditada || resultado.motivo === 'ya_acreditada'
+          ? 'exitosa'
+          : 'rechazada';
+
+      return respuesta.redirect(`${app}/?recarga=${estado}`);
+    } catch (error) {
+      console.error('Error confirmando el pago de Payphone:', error.message);
+      return respuesta.redirect(`${app}/?recarga=error`);
+    }
   });
 
   aplicacion.use(express.json({ limit: '750kb' }));
@@ -277,7 +312,8 @@ function crearAplicacion({ almacen, auth, db }) {
   }
 
   registrarRuta('get', '/categorias', async () => ({
-    datos: categorias,
+    // Las edita el administrador desde el panel (Configuración).
+    datos: (await servicio.configuracion()).categorias,
   }));
 
   registrarRuta('get', '/terminos/vigentes', async () => ({
@@ -285,7 +321,9 @@ function crearAplicacion({ almacen, auth, db }) {
   }));
 
   registrarRuta('post', '/terminos/aceptar', async (solicitud) =>
-    servicio.aceptarTerminos(solicitud.usuario.uid, solicitud.body),
+    servicio.aceptarTerminos(solicitud.usuario.uid, solicitud.body, {
+      correo: solicitud.usuario.email ?? null,
+    }),
   );
 
   registrarRuta('get', '/perfil', async (solicitud) => ({
@@ -503,6 +541,33 @@ function crearAplicacion({ almacen, auth, db }) {
     ),
   );
 
+  // --- Billetera: saldo, recargas con Payphone y movimientos ---
+
+  registrarRuta('get', '/billetera', (solicitud) =>
+    servicio.obtenerBilletera(solicitud.usuario.uid),
+  );
+
+  registrarRuta('post', '/billetera/recargas', (solicitud) =>
+    servicio.crearRecarga(
+      solicitud.usuario.uid,
+      solicitud.body.montoCentavos,
+      pasarela,
+      {
+        appUrl: process.env.APP_URL || 'http://localhost:5000',
+        // Dirección pública del servidor, a donde Payphone devuelve al usuario.
+        servidorUrl:
+          process.env.SERVER_URL ||
+          `${solicitud.get('x-forwarded-proto') || solicitud.protocol}://${solicitud.get('host')}`,
+        correo: solicitud.usuario.email ?? null,
+      },
+    ),
+  );
+
+  // Devuelve el saldo al día y marca como vencidas las recargas sin pagar.
+  registrarRuta('post', '/billetera/recargas/sincronizar', (solicitud) =>
+    servicio.sincronizarRecargas(solicitud.usuario.uid),
+  );
+
   // --- Solicitud para ser proveedor (verificación con cédula) ---
 
   registrarRuta('get', '/proveedor/solicitud', (solicitud) =>
@@ -521,6 +586,63 @@ function crearAplicacion({ almacen, auth, db }) {
   registrarRuta('post', '/proveedor/solicitud', (solicitud) =>
     servicio.enviarSolicitudProveedor(solicitud.usuario.uid, solicitud.body),
   );
+
+  // --- Ruta por calles (se dibuja dentro de la app) ---
+
+  registrarRuta('get', '/ruta', async (solicitud) => {
+    const numero = (nombre, minimo, maximo) => {
+      const valor = Number(solicitud.query[nombre]);
+      if (!Number.isFinite(valor) || valor < minimo || valor > maximo) {
+        throw new ErrorHelpi(400, `El parámetro ${nombre} no es válido.`);
+      }
+      return valor;
+    };
+
+    const origen = {
+      latitud: numero('origenLat', -90, 90),
+      longitud: numero('origenLng', -180, 180),
+    };
+    const destino = {
+      latitud: numero('destinoLat', -90, 90),
+      longitud: numero('destinoLng', -180, 180),
+    };
+
+    return { datos: await ruteador.calcular(origen, destino) };
+  });
+
+  // --- Verificación del teléfono por SMS ---
+
+  registrarRuta('post', '/telefono/enviar-codigo', (solicitud) =>
+    servicio.enviarCodigoTelefono(solicitud.usuario.uid),
+  );
+
+  registrarRuta('post', '/telefono/verificar', (solicitud) =>
+    servicio.verificarCodigoTelefono(solicitud.usuario.uid, solicitud.body),
+  );
+
+  // --- Ayuda y soporte ---
+
+  registrarRuta('get', '/soporte', (solicitud) =>
+    servicio.misTicketsSoporte(solicitud.usuario.uid),
+  );
+
+  registrarRuta('post', '/soporte', (solicitud) =>
+    servicio.crearTicketSoporte(solicitud.usuario.uid, solicitud.body),
+  );
+
+  registrarRuta('get', '/admin/soporte', async (solicitud) => {
+    verificarAdministrador(solicitud);
+    return servicio.listarTicketsSoporteAdmin(solicitud.query.estado || 'abierto');
+  });
+
+  registrarRuta('patch', '/admin/soporte/:id', async (solicitud) => {
+    const admin = verificarAdministrador(solicitud);
+    return servicio.responderTicketSoporteAdmin(
+      admin,
+      identificador(solicitud),
+      solicitud.body,
+    );
+  });
 
   // Número que se muestra en la campanita de notificaciones.
   registrarRuta('get', '/notificaciones/sin-leer', (solicitud) =>
@@ -775,6 +897,28 @@ function crearAplicacion({ almacen, auth, db }) {
   );
 
   registrarRuta(
+    'get',
+    '/admin/usuarios/:id/billetera',
+    async (solicitud) => {
+      verificarAdministrador(solicitud);
+      return servicio.obtenerBilletera(identificador(solicitud));
+    },
+  );
+
+  registrarRuta(
+    'post',
+    '/admin/usuarios/:id/saldo',
+    async (solicitud) => {
+      const admin = verificarAdministrador(solicitud);
+      return servicio.ajustarSaldoAdmin(
+        admin,
+        identificador(solicitud),
+        solicitud.body,
+      );
+    },
+  );
+
+  registrarRuta(
     'post',
     '/admin/usuarios/:id/aviso',
     async (solicitud) => {
@@ -894,6 +1038,118 @@ function crearAplicacion({ almacen, auth, db }) {
 
   registrarRuta(
     'get',
+    '/admin/configuracion',
+    async (solicitud) => {
+      verificarAdministrador(solicitud);
+      return servicio.configuracion();
+    },
+  );
+
+  registrarRuta(
+    'patch',
+    '/admin/configuracion',
+    async (solicitud) => {
+      const admin = verificarAdministrador(solicitud);
+      return servicio.actualizarConfiguracionAdmin(admin, solicitud.body);
+    },
+  );
+
+  // Estadísticas de dinero y servicios para el Resumen del panel.
+  registrarRuta(
+    'get',
+    '/admin/estadisticas',
+    async (solicitud) => {
+      verificarAdministrador(solicitud);
+
+      const [movimientos, billeteras, solicitudes] = await Promise.all([
+        db.collection('movimientos_billetera').get(),
+        db.collection('billeteras').get(),
+        db.collection('solicitudes').get(),
+      ]);
+
+      // Últimos 6 meses (incluido el actual), en hora de Ecuador.
+      const meses = [];
+      const hoy = new Date();
+      for (let i = 5; i >= 0; i -= 1) {
+        const fecha = new Date(Date.UTC(hoy.getUTCFullYear(), hoy.getUTCMonth() - i, 1));
+        meses.push(fecha.toISOString().slice(0, 7));
+      }
+      const porMes = Object.fromEntries(
+        meses.map((mes) => [
+          mes,
+          { comisionesCentavos: 0, recargasCentavos: 0, serviciosCompletados: 0 },
+        ]),
+      );
+      const mesDe = (valor) => {
+        if (!valor) return null;
+        const fecha = typeof valor.toDate === 'function' ? valor.toDate() : new Date(valor);
+        if (Number.isNaN(fecha.getTime())) return null;
+        // UTC-5
+        return new Date(fecha.getTime() - 5 * 60 * 60 * 1000).toISOString().slice(0, 7);
+      };
+
+      const totales = {
+        comisionesCobradasCentavos: 0,
+        recargasCentavos: 0,
+        cantidadRecargas: 0,
+        ajustesAdminCentavos: 0,
+        saldoDisponibleCentavos: 0,
+        saldoRetenidoCentavos: 0,
+        billeteras: billeteras.size,
+        valorServiciosCompletadosCentavos: 0,
+      };
+
+      for (const doc of movimientos.docs) {
+        const m = doc.data();
+        const monto = Number(m.montoCentavos) || 0;
+        const mes = mesDe(m.creada);
+
+        if (m.tipo === 'comision_cobrada') {
+          totales.comisionesCobradasCentavos += monto;
+          if (porMes[mes]) porMes[mes].comisionesCentavos += monto;
+        } else if (m.tipo === 'recarga') {
+          totales.recargasCentavos += monto;
+          totales.cantidadRecargas += 1;
+          if (porMes[mes]) porMes[mes].recargasCentavos += monto;
+        } else if (m.tipo === 'ajuste_admin') {
+          totales.ajustesAdminCentavos += monto;
+        }
+      }
+
+      for (const doc of billeteras.docs) {
+        const b = doc.data();
+        totales.saldoDisponibleCentavos += Number(b.disponibleCentavos) || 0;
+        totales.saldoRetenidoCentavos += Number(b.retenidoCentavos) || 0;
+      }
+
+      const porEstado = {};
+      const porCategoria = {};
+      for (const doc of solicitudes.docs) {
+        const s = doc.data();
+        const estado = s.estado || 'Publicada';
+        porEstado[estado] = (porEstado[estado] || 0) + 1;
+        if (s.categoria) {
+          porCategoria[s.categoria] = (porCategoria[s.categoria] || 0) + 1;
+        }
+        if (estado === 'Completada') {
+          totales.valorServiciosCompletadosCentavos += Number(s.montoCentavos) || 0;
+          const mes = mesDe(s.actualizada || s.creada);
+          if (porMes[mes]) porMes[mes].serviciosCompletados += 1;
+        }
+      }
+
+      return {
+        totales,
+        porEstado,
+        porCategoria,
+        porMes: meses.map((mes) => ({ mes, ...porMes[mes] })),
+        comisionPorcentaje: (await servicio.configuracion()).comisionPorcentaje,
+      };
+    },
+  );
+
+  registrarRuta(
+    'get',
     '/admin/historial',
     async (solicitud) => {
       verificarAdministrador(solicitud);
@@ -936,43 +1192,9 @@ function crearAplicacion({ almacen, auth, db }) {
     '/admin/solicitudes/:id',
     async (solicitud) => {
       const admin = verificarAdministrador(solicitud);
-      const idSolicitud = identificador(solicitud);
 
-      const referencia = db.doc(`solicitudes/${idSolicitud}`);
-      let tituloRetirada = null;
-
-      await db.runTransaction(async (transaccion) => {
-        const documento = await transaccion.get(referencia);
-
-        exigir(
-          documento.exists,
-          'La solicitud no existe.',
-          404,
-        );
-
-        exigir(
-          !documento.data().pagoId,
-          'Resuelve el pago antes de retirar la solicitud.',
-          409,
-        );
-
-        tituloRetirada = documento.data().titulo ?? null;
-
-        transaccion.update(referencia, {
-          estado: 'Cancelada',
-          retiradaPorAdmin: true,
-        });
-      });
-
-      await servicio.registrarAccionAdmin(
-        admin,
-        'solicitud_retirada',
-        'solicitud',
-        idSolicitud,
-        { titulo: tituloRetirada },
-      );
-
-      return { correcto: true };
+      // Queda Cancelada y se devuelve la comisión retenida al prestador.
+      return servicio.retirarSolicitudAdmin(admin, identificador(solicitud));
     },
   );
 

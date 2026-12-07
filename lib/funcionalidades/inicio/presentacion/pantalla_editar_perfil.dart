@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../../../nucleo/componentes/componentes_helpi.dart';
 import '../../../nucleo/tema/colores_app.dart';
 import '../../registro/datos/repositorio_perfil.dart';
+import '../../../nucleo/servicios/catalogo_categorias.dart';
 
 class PantallaEditarPerfil extends StatefulWidget {
   const PantallaEditarPerfil({super.key, required this.perfil});
@@ -28,14 +29,7 @@ class _EstadoPantallaEditarPerfil extends State<PantallaEditarPerfil> {
 
   final Set<String> _categoriasSeleccionadas = {};
 
-  static const _catalogoCategorias = [
-    'Soporte técnico',
-    'Tutorías',
-    'Reparaciones',
-    'Hogar',
-    'Mascotas',
-    'Mudanzas',
-  ];
+  static List<String> get _catalogoCategorias => CatalogoCategorias.lista;
 
   bool _guardando = false;
   String? _error;

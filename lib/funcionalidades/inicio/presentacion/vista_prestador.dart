@@ -4,9 +4,13 @@ import 'package:google_maps_flutter/google_maps_flutter.dart';
 
 import '../../../nucleo/componentes/componentes_helpi.dart';
 import '../../../nucleo/servicios/cliente_api.dart';
+import '../../../nucleo/servicios/rutas_mapa.dart';
 import '../../../nucleo/tema/colores_app.dart';
+import '../../billetera/datos/repositorio_billetera.dart';
+import '../../billetera/presentacion/pantalla_billetera.dart';
 import '../../solicitudes/datos/repositorio_solicitudes.dart';
 import 'pantalla_elegir_ubicacion.dart';
+import '../../../nucleo/servicios/catalogo_categorias.dart';
 
 class VistaPrestador extends StatefulWidget {
   const VistaPrestador({
@@ -35,15 +39,7 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
 
   final List<Map<String, dynamic>> _solicitudes = [];
 
-  static const _categorias = [
-    'Todas',
-    'Soporte técnico',
-    'Tutorías',
-    'Reparaciones',
-    'Hogar',
-    'Mascotas',
-    'Mudanzas',
-  ];
+  static List<String> get _categorias => CatalogoCategorias.conTodas;
 
   String _categoria = 'Todas';
   String _orden = 'Recientes';
@@ -326,6 +322,8 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
     });
 
     try {
+      final comision = RepositorioBilletera.comision(solicitud['montoCentavos']);
+
       final confirmar = await showDialog<bool>(
         context: context,
         builder: (dialogo) => AlertDialog(
@@ -334,6 +332,9 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
             '${solicitud['titulo']}\n\n'
             'Fecha: ${_fecha(solicitud['fechaServicio'])}\n'
             'Monto ofrecido: ${_monto(solicitud)}\n\n'
+            'Se retendrán ${RepositorioBilletera.dolares(comision)} (13%) de tu '
+            'saldo. Se descuentan cuando el servicio se complete y se '
+            'devuelven si se cancela.\n\n'
             '¿Quieres aceptar este servicio?',
           ),
           actions: [
@@ -364,6 +365,40 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
       await _cargar();
     } catch (error) {
       if (!mounted) return;
+
+      // Sin saldo suficiente: ofrece ir a recargar.
+      if (error is ErrorApiHelpi && error.codigoEstado == 402) {
+        final recargar = await showDialog<bool>(
+          context: context,
+          builder: (dialogo) => AlertDialog(
+            icon: const Icon(
+              Icons.account_balance_wallet_outlined,
+              color: ColoresApp.coral,
+              size: 40,
+            ),
+            title: const Text('Saldo insuficiente'),
+            content: Text(error.mensaje),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogo, false),
+                child: const Text('Ahora no'),
+              ),
+              FilledButton.icon(
+                onPressed: () => Navigator.pop(dialogo, true),
+                icon: const Icon(Icons.add_card),
+                label: const Text('Recargar saldo'),
+              ),
+            ],
+          ),
+        );
+
+        if (recargar == true && mounted) {
+          await Navigator.of(context).push<void>(
+            MaterialPageRoute<void>(builder: (_) => const PantallaBilletera()),
+          );
+        }
+        return;
+      }
 
       aviso(context, _mensajeError(error));
 
@@ -515,11 +550,29 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
           ),
           const SizedBox(height: 12),
           Text('${solicitud['ciudad']} · ${solicitud['sector']}'),
-          if (distancia is num)
+          if (distancia is num) ...[
             Text(
               '${distancia.toStringAsFixed(1)} km en línea recta '
               'desde tu punto de búsqueda',
             ),
+            Row(
+              children: [
+                const Icon(
+                  Icons.directions_car_outlined,
+                  size: 16,
+                  color: ColoresApp.verdeAzulado,
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  RutasMapa.textoTiempo(distancia.toDouble()),
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                    color: ColoresApp.verdeAzulado,
+                  ),
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: 8),
           Text(_fecha(solicitud['fechaServicio'])),
           Text('${solicitud['horario']}'),
@@ -549,6 +602,19 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
                 onPressed: _bloqueada ? null : () => _ocultar(solicitud),
                 child: const Text('Ocultar'),
               ),
+              if (RutasMapa.coordenadas(solicitud['ubicacion']) case final punto?)
+                TextButton.icon(
+                  onPressed: () => RutasMapa.abrirComoLlegar(
+                    context,
+                    latitud: punto.latitud,
+                    longitud: punto.longitud,
+                    titulo: '${solicitud['titulo'] ?? 'Cómo llegar'}',
+                    origenLatitud: _latitud,
+                    origenLongitud: _longitud,
+                  ),
+                  icon: const Icon(Icons.directions_outlined, size: 18),
+                  label: const Text('Cómo llegar'),
+                ),
             ],
           ),
           const SizedBox(height: 8),

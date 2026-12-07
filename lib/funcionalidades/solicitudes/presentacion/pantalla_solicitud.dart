@@ -6,6 +6,7 @@ import '../../../nucleo/componentes/componentes_helpi.dart';
 import '../../../nucleo/tema/colores_app.dart';
 import '../../inicio/presentacion/pantalla_elegir_ubicacion.dart';
 import '../datos/repositorio_solicitudes.dart';
+import '../../../nucleo/servicios/catalogo_categorias.dart';
 
 enum ModoFormularioSolicitud { crear, editar, duplicar }
 
@@ -34,16 +35,9 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
   final _horario = TextEditingController();
   final _monto = TextEditingController();
 
-  static const _categorias = [
-    'Soporte técnico',
-    'Tutorías',
-    'Reparaciones',
-    'Hogar',
-    'Mascotas',
-    'Mudanzas',
-  ];
+  static List<String> get _categorias => CatalogoCategorias.lista;
 
-  String _categoria = 'Soporte técnico';
+  String _categoria = CatalogoCategorias.lista.first;
   String _ciudad = '';
   String _sector = '';
 
@@ -54,7 +48,7 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
   // Valores iniciales para detectar cambios sin guardar
   String _tituloInicial = '';
   String _descripcionInicial = '';
-  String _categoriaInicial = 'Soporte técnico';
+  String _categoriaInicial = CatalogoCategorias.lista.first;
   String _horarioInicial = '';
   String _montoInicial = '';
   String _ciudadInicial = '';
@@ -101,8 +95,9 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
     _horario.text = (inicial['horario'] ?? '').toString().trim();
 
     final cat = (inicial['categoria'] ?? '').toString().trim();
-    if (_categorias.contains(cat)) {
+    if (cat.isNotEmpty) {
       _categoria = cat;
+      _categoriaInicial = cat;
     }
 
     final centavos = inicial['montoCentavos'];
@@ -577,7 +572,9 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
                         decoration: const InputDecoration(
                           labelText: 'Categoría',
                         ),
-                        items: _categorias.map((categoria) {
+                        // Incluye la categoría actual aunque el administrador
+                        // la haya quitado, para poder editar solicitudes antiguas.
+                        items: {..._categorias, _categoria}.map((categoria) {
                           return DropdownMenuItem(
                             value: categoria,
                             child: Text(categoria),

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import '../../../nucleo/servicios/cliente_api.dart';
+import '../../../nucleo/servicios/catalogo_categorias.dart';
 
 /// Solicitud para ser proveedor (prestador verificado).
 ///
@@ -11,14 +12,8 @@ import '../../../nucleo/servicios/cliente_api.dart';
 class RepositorioProveedor {
   final _api = ClienteApi();
 
-  static const categorias = [
-    'Soporte técnico',
-    'Tutorías',
-    'Reparaciones',
-    'Hogar',
-    'Mascotas',
-    'Mudanzas',
-  ];
+  /// Las configura el administrador; ver CatalogoCategorias.
+  static List<String> get categorias => CatalogoCategorias.lista;
 
   /// Fotos que se pueden subir. Frente y reverso son obligatorias.
   static const cedulaFrente = 'cedula_frente';

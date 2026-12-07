@@ -8,6 +8,7 @@ const {
   ErrorHelpi,
   estaSuspendido,
   cedulaEcuatorianaValida,
+  calcularComision,
 } = require('../src/dominio');
 
 class AlmacenEnMemoria {
@@ -179,6 +180,17 @@ function crearEscenarioBase() {
   };
 
   almacen.set(`solicitudes/${solicitudId}`, solicitudBase);
+
+  // Saldo suficiente para que los prestadores puedan aceptar (comisión 13%).
+  for (const uid of [uidPrestador, uidTercero, uidSolicitante]) {
+    almacen.set(`billeteras/${uid}`, {
+      uid,
+      disponibleCentavos: 100000,
+      retenidoCentavos: 0,
+      totalRecargadoCentavos: 100000,
+      totalComisionesCentavos: 0,
+    });
+  }
 
   return {
     almacen,
@@ -2617,4 +2629,384 @@ test('Eliminar usuario: limpia datos sueltos aunque el perfil ya no exista', asy
   assert.equal(resumen.solicitudesBorradas, 1);
   assert.equal(await almacen.get('notificaciones/huerfana'), null);
   assert.equal(await almacen.get('solicitudes/huerfana'), null);
+});
+
+
+// -----------------------------------------------------------------------------
+// Billetera: retención del 13%, cobro al completar y devolución al cancelar
+// -----------------------------------------------------------------------------
+
+function saldoDe(almacen, uid) {
+  return almacen.datos.get(`billeteras/${uid}`);
+}
+
+function dejarSaldo(almacen, uid, centavos) {
+  almacen.datos.set(`billeteras/${uid}`, {
+    uid,
+    disponibleCentavos: centavos,
+    retenidoCentavos: 0,
+    totalRecargadoCentavos: centavos,
+    totalComisionesCentavos: 0,
+  });
+}
+
+test('Billetera: la comisión es el 13% redondeado', () => {
+  assert.equal(calcularComision(2500), 325);
+  assert.equal(calcularComision(1000), 130);
+  assert.equal(calcularComision(999), 130);
+  assert.equal(calcularComision(0), 0);
+  assert.equal(calcularComision(undefined), 0);
+});
+
+test('Billetera: sin saldo suficiente no se puede aceptar', async () => {
+  const { almacen, servicio, solicitudId, uidPrestador } = crearEscenarioBase();
+  dejarSaldo(almacen, uidPrestador, 300); // necesita 325
+
+  await assert.rejects(
+    servicio.cambiarEstado(uidPrestador, solicitudId, 'aceptar'),
+    (e) => e instanceof ErrorHelpi && e.estado === 402 && /Saldo insuficiente/.test(e.message),
+  );
+
+  assert.equal((await almacen.get(`solicitudes/${solicitudId}`)).estado, 'Publicada');
+  assert.equal(saldoDe(almacen, uidPrestador).disponibleCentavos, 300);
+});
+
+test('Billetera: aceptar retiene y completar cobra la comisión', async () => {
+  const { almacen, servicio, solicitudId, uidPrestador, uidSolicitante } =
+    crearEscenarioBase();
+  dejarSaldo(almacen, uidPrestador, 1000);
+
+  await servicio.cambiarEstado(uidPrestador, solicitudId, 'aceptar');
+
+  let billetera = saldoDe(almacen, uidPrestador);
+  assert.equal(billetera.disponibleCentavos, 675);
+  assert.equal(billetera.retenidoCentavos, 325);
+
+  const aceptada = await almacen.get(`solicitudes/${solicitudId}`);
+  assert.equal(aceptada.comisionEstado, 'retenida');
+  assert.equal(aceptada.comisionRetenidaCentavos, 325);
+
+  await servicio.cambiarEstado(uidPrestador, solicitudId, 'iniciar');
+  await servicio.cambiarEstado(uidPrestador, solicitudId, 'finalizar');
+  await servicio.cambiarEstado(uidSolicitante, solicitudId, 'confirmar');
+
+  billetera = saldoDe(almacen, uidPrestador);
+  assert.equal(billetera.disponibleCentavos, 675);
+  assert.equal(billetera.retenidoCentavos, 0);
+  assert.equal(billetera.totalComisionesCentavos, 325);
+  assert.equal((await almacen.get(`solicitudes/${solicitudId}`)).comisionEstado, 'cobrada');
+
+  const { movimientos } = await servicio.obtenerBilletera(uidPrestador);
+  assert.deepEqual(
+    movimientos.map((m) => m.tipo).sort(),
+    ['comision_cobrada', 'retencion'],
+  );
+});
+
+test('Billetera: cancelar devuelve lo retenido (prestador o solicitante)', async () => {
+  for (const quienCancela of ['prestador', 'solicitante']) {
+    const { almacen, servicio, solicitudId, uidPrestador, uidSolicitante } =
+      crearEscenarioBase();
+    dejarSaldo(almacen, uidPrestador, 1000);
+
+    await servicio.cambiarEstado(uidPrestador, solicitudId, 'aceptar');
+    await servicio.cambiarEstado(
+      quienCancela === 'prestador' ? uidPrestador : uidSolicitante,
+      solicitudId,
+      'cancelar',
+      'Tuve un imprevisto y no puedo asistir',
+    );
+
+    const billetera = saldoDe(almacen, uidPrestador);
+    assert.equal(billetera.disponibleCentavos, 1000, quienCancela);
+    assert.equal(billetera.retenidoCentavos, 0, quienCancela);
+    assert.equal(
+      (await almacen.get(`solicitudes/${solicitudId}`)).comisionEstado,
+      'liberada',
+    );
+  }
+});
+
+test('Billetera: el administrador al retirar o eliminar devuelve lo retenido', async () => {
+  const admin = { uid: 'admin_1', correo: 'admin@helpi.ec' };
+
+  {
+    const { almacen, servicio, solicitudId, uidPrestador } = crearEscenarioBase();
+    dejarSaldo(almacen, uidPrestador, 1000);
+    await servicio.cambiarEstado(uidPrestador, solicitudId, 'aceptar');
+    await servicio.retirarSolicitudAdmin(admin, solicitudId);
+
+    assert.equal((await almacen.get(`solicitudes/${solicitudId}`)).estado, 'Cancelada');
+    assert.equal(saldoDe(almacen, uidPrestador).disponibleCentavos, 1000);
+    assert.equal(saldoDe(almacen, uidPrestador).retenidoCentavos, 0);
+  }
+
+  {
+    const { almacen, servicio, solicitudId, uidPrestador } = crearEscenarioBase();
+    dejarSaldo(almacen, uidPrestador, 1000);
+    await servicio.cambiarEstado(uidPrestador, solicitudId, 'aceptar');
+    await servicio.eliminarSolicitudAdmin(admin, solicitudId);
+
+    assert.equal(await almacen.get(`solicitudes/${solicitudId}`), null);
+    assert.equal(saldoDe(almacen, uidPrestador).disponibleCentavos, 1000);
+  }
+});
+
+test('Billetera: recarga con Payphone se confirma y acredita una sola vez', async () => {
+  const { almacen, servicio, uidPrestador } = crearEscenarioBase();
+  dejarSaldo(almacen, uidPrestador, 0);
+
+  const preparadas = new Map();
+  let estadoPago = 'Approved';
+  const pasarela = {
+    async preparar(datos) {
+      preparadas.set(datos.clientTransactionId, datos);
+      return {
+        paymentId: 'pay_1',
+        url: `https://pay.payphonetodoesposible.com/Anonymous/Index?paymentId=pay_1`,
+      };
+    },
+    async confirmar(id, clientTxId) {
+      const datos = preparadas.get(clientTxId);
+      return {
+        transactionId: id,
+        clientTransactionId: clientTxId,
+        transactionStatus: estadoPago,
+        statusCode: estadoPago === 'Approved' ? 3 : 2,
+        amount: datos.montoCentavos,
+        cardBrand: 'Visa',
+        lastDigits: '1234',
+      };
+    },
+  };
+
+  // Validaciones.
+  await assert.rejects(
+    servicio.crearRecarga(uidPrestador, 50, pasarela),
+    (e) => e instanceof ErrorHelpi && e.estado === 400,
+  );
+  await assert.rejects(
+    servicio.crearRecarga(uidPrestador, 1000, null),
+    (e) => e instanceof ErrorHelpi && e.estado === 503,
+  );
+
+  const { id, url } = await servicio.crearRecarga(uidPrestador, 1000, pasarela, {
+    appUrl: 'http://localhost:5000/',
+    servidorUrl: 'http://localhost:3000',
+  });
+  assert.match(url, /payphone/);
+  const preparada = preparadas.get(id);
+  assert.equal(preparada.responseUrl, 'http://localhost:3000/api/payphone/respuesta');
+  assert.equal(preparada.cancellationUrl, 'http://localhost:5000/?recarga=cancelada');
+  assert.equal(preparada.montoCentavos, 1000);
+
+  // Pendiente mientras no se confirme.
+  let billetera = await servicio.obtenerBilletera(uidPrestador);
+  assert.equal(billetera.disponibleCentavos, 0);
+  assert.equal(billetera.recargasPendientes, 1);
+
+  // Datos inválidos o clientTransactionId desconocido: no acredita.
+  assert.equal((await servicio.confirmarRecargaPayphone('abc', id, pasarela)).acreditada, false);
+  assert.equal((await servicio.confirmarRecargaPayphone(55, 'NOEXISTE', pasarela)).acreditada, false);
+
+  // Payphone aprueba: se acredita.
+  const resultado = await servicio.confirmarRecargaPayphone('987', id, pasarela);
+  assert.equal(resultado.acreditada, true);
+  billetera = await servicio.obtenerBilletera(uidPrestador);
+  assert.equal(billetera.disponibleCentavos, 1000);
+  assert.equal(billetera.recargasPendientes, 0);
+  assert.match(billetera.movimientos[0].descripcion, /Payphone \(Visa 1234\)/);
+
+  // El usuario recarga la página de respuesta: no se duplica.
+  const repetida = await servicio.confirmarRecargaPayphone('987', id, pasarela);
+  assert.equal(repetida.motivo, 'ya_acreditada');
+  assert.equal(saldoDe(almacen, uidPrestador).disponibleCentavos, 1000);
+
+  // Pago cancelado en Payphone: no suma y queda rechazada.
+  estadoPago = 'Canceled';
+  const segunda = await servicio.crearRecarga(uidPrestador, 500, pasarela);
+  const cancelada = await servicio.confirmarRecargaPayphone('988', segunda.id, pasarela);
+  assert.equal(cancelada.acreditada, false);
+  assert.equal((await almacen.get(`recargas/${segunda.id}`)).estado, 'rechazada');
+  assert.equal(saldoDe(almacen, uidPrestador).disponibleCentavos, 1000);
+});
+
+test('Billetera: ajuste del administrador no deja saldo negativo', async () => {
+  const { almacen, servicio, uidPrestador } = crearEscenarioBase();
+  const admin = { uid: 'admin_1', correo: 'admin@helpi.ec' };
+  dejarSaldo(almacen, uidPrestador, 500);
+
+  await servicio.ajustarSaldoAdmin(admin, uidPrestador, {
+    montoCentavos: 1000,
+    motivo: 'Saldo de cortesía',
+  });
+  assert.equal(saldoDe(almacen, uidPrestador).disponibleCentavos, 1500);
+
+  await assert.rejects(
+    servicio.ajustarSaldoAdmin(admin, uidPrestador, {
+      montoCentavos: -2000,
+      motivo: 'Corrección',
+    }),
+    (e) => e instanceof ErrorHelpi && e.estado === 409,
+  );
+
+  const historial = documentosDe(almacen, 'acciones_admin');
+  assert.equal(historial.at(-1).accion, 'saldo_ajustado');
+});
+
+// -----------------------------------------------------------------------------
+// Configuración del administrador: categorías y comisión
+// -----------------------------------------------------------------------------
+
+test('Configuración: el administrador cambia categorías y comisión', async () => {
+  const { almacen, servicio, solicitudId, uidPrestador, uidSolicitante } =
+    crearEscenarioBase();
+  const admin = { uid: 'admin_1', correo: 'admin@helpi.ec' };
+
+  // Valores por defecto.
+  let config = await servicio.configuracion();
+  assert.ok(config.categorias.includes('Reparaciones'));
+  assert.equal(config.comisionPorcentaje, 13);
+
+  // Validaciones.
+  await assert.rejects(
+    servicio.actualizarConfiguracionAdmin(admin, { categorias: ['Hogar', 'hogar'] }),
+    (e) => e instanceof ErrorHelpi && /repetida/.test(e.message),
+  );
+  await assert.rejects(
+    servicio.actualizarConfiguracionAdmin(admin, { comisionPorcentaje: 80 }),
+    (e) => e instanceof ErrorHelpi && e.estado === 400,
+  );
+
+  config = await servicio.actualizarConfiguracionAdmin(admin, {
+    categorias: ['Reparaciones', 'Hogar', 'Jardinería'],
+    comisionPorcentaje: 10,
+  });
+  assert.deepEqual(config.categorias, ['Reparaciones', 'Hogar', 'Jardinería']);
+  assert.equal(config.comisionPorcentaje, 10);
+
+  // La nueva comisión se aplica al aceptar (10% de 2500 = 250).
+  almacen.datos.set(`billeteras/${uidPrestador}`, {
+    uid: uidPrestador, disponibleCentavos: 1000, retenidoCentavos: 0,
+  });
+  await servicio.cambiarEstado(uidPrestador, solicitudId, 'aceptar');
+  assert.equal(almacen.datos.get(`billeteras/${uidPrestador}`).retenidoCentavos, 250);
+
+  // Una categoría quitada ya no se acepta al publicar; una nueva sí.
+  const base = {
+    titulo: 'Cortar el césped del patio',
+    descripcion: 'Necesito cortar el césped y recoger las hojas del patio trasero.',
+    ciudad: 'Riobamba',
+    sector: 'Centro',
+    horario: 'Por la mañana',
+    fechaServicio: '2026-11-20T15:00:00.000Z',
+    montoCentavos: 2000,
+    ubicacion: { latitud: -1.67, longitud: -78.65 },
+  };
+  await assert.rejects(
+    servicio.crear(uidSolicitante, { ...base, categoria: 'Mascotas' }),
+    (e) => e instanceof ErrorHelpi && /categoría/.test(e.message),
+  );
+  const nueva = await servicio.crear(uidSolicitante, { ...base, categoria: 'Jardinería' });
+  assert.equal(nueva.categoria, 'Jardinería');
+  assert.equal(nueva.historial[0].accion, 'publicar');
+});
+
+test('Historial: cada cambio de estado queda en la línea de tiempo', async () => {
+  const { almacen, servicio, solicitudId, uidPrestador, uidSolicitante } =
+    crearEscenarioBase();
+
+  await servicio.cambiarEstado(uidPrestador, solicitudId, 'aceptar');
+  await servicio.cambiarEstado(uidPrestador, solicitudId, 'iniciar');
+  await servicio.cambiarEstado(uidPrestador, solicitudId, 'finalizar');
+  await servicio.cambiarEstado(uidSolicitante, solicitudId, 'confirmar');
+
+  const { historial } = await almacen.get(`solicitudes/${solicitudId}`);
+  assert.deepEqual(
+    historial.map((e) => `${e.accion}:${e.por}`),
+    ['aceptar:prestador', 'iniciar:prestador', 'finalizar:prestador', 'confirmar:solicitante'],
+  );
+  assert.ok(historial.every((e) => typeof e.fecha === 'string'));
+});
+
+test('Mensajería: verificación del teléfono por SMS y correos de avisos', async () => {
+  const { almacen, solicitudId, uidPrestador, uidSolicitante } = crearEscenarioBase();
+  let ahora = new Date('2026-11-10T12:00:00.000Z');
+
+  const correos = [];
+  const codigos = new Map();
+  const correo = { enviar: async (c) => { correos.push(c); return true; } };
+  const sms = {
+    modoPrueba: true,
+    iniciar: async (tel) => { codigos.set(tel, '123456'); return true; },
+    comprobar: async (tel, codigo) => codigos.get(tel) === codigo,
+  };
+  const servicio = new ServicioHelpi(almacen, () => ahora, { correo, sms });
+  const esperar = () => new Promise((r) => setTimeout(r, 10));
+
+  // Sin teléfono no se puede pedir el código.
+  await assert.rejects(
+    servicio.enviarCodigoTelefono(uidPrestador),
+    (e) => e instanceof ErrorHelpi && /teléfono válido/.test(e.message),
+  );
+
+  const perfil = almacen.datos.get(`usuarios/${uidPrestador}`);
+  almacen.datos.set(`usuarios/${uidPrestador}`, {
+    ...perfil, telefono: '+593987654321', correo: 'pedro@helpi.ec',
+  });
+
+  const envio = await servicio.enviarCodigoTelefono(uidPrestador);
+  assert.equal(envio.telefono, '+593 •••• 4321');
+
+  // Límite de un envío por minuto.
+  await assert.rejects(
+    servicio.enviarCodigoTelefono(uidPrestador),
+    (e) => e instanceof ErrorHelpi && e.estado === 429,
+  );
+
+  await assert.rejects(
+    servicio.verificarCodigoTelefono(uidPrestador, { codigo: '000000' }),
+    (e) => e instanceof ErrorHelpi && /incorrecto/.test(e.message),
+  );
+  await servicio.verificarCodigoTelefono(uidPrestador, { codigo: '123456' });
+  assert.equal(almacen.datos.get(`usuarios/${uidPrestador}`).telefonoVerificado, true);
+
+  ahora = new Date('2026-11-10T12:05:00.000Z');
+  await assert.rejects(
+    servicio.enviarCodigoTelefono(uidPrestador),
+    (e) => e instanceof ErrorHelpi && e.estado === 409,
+  );
+
+  // Al aceptar un servicio, el solicitante recibe un correo.
+  const sol = almacen.datos.get(`usuarios/${uidSolicitante}`);
+  almacen.datos.set(`usuarios/${uidSolicitante}`, { ...sol, correo: 'ana@helpi.ec' });
+  almacen.datos.set(`billeteras/${uidPrestador}`, {
+    uid: uidPrestador, disponibleCentavos: 5000, retenidoCentavos: 0,
+  });
+  await servicio.cambiarEstado(uidPrestador, solicitudId, 'aceptar');
+  await esperar();
+  assert.ok(correos.some((c) => c.para === 'ana@helpi.ec' && /Aceptaron/.test(c.asunto)));
+
+  // Soporte: el usuario escribe y el administrador responde (alerta + correo).
+  const ticket = await servicio.crearTicketSoporte(uidSolicitante, {
+    tema: 'pagos',
+    asunto: 'No veo mi recarga',
+    mensaje: 'Hice una recarga <b>ayer</b> y no aparece en mi saldo.',
+  });
+  assert.equal(ticket.estado, 'abierto');
+  assert.equal((await servicio.misTicketsSoporte(uidSolicitante)).datos.length, 1);
+  assert.equal((await servicio.listarTicketsSoporteAdmin('abierto')).datos.length, 1);
+
+  await servicio.responderTicketSoporteAdmin(
+    { uid: 'admin_1', correo: 'admin@helpi.ec' },
+    ticket.id,
+    { respuesta: 'Ya revisamos y tu saldo fue acreditado.' },
+  );
+  await esperar();
+  assert.equal(almacen.datos.get(`tickets_soporte/${ticket.id}`).estado, 'atendido');
+  assert.ok(correos.some((c) => c.para === 'ana@helpi.ec' && /Respuesta a tu mensaje/.test(c.asunto)));
+  await assert.rejects(
+    servicio.responderTicketSoporteAdmin({ uid: 'admin_1' }, ticket.id, { respuesta: 'Otra vez.' }),
+    (e) => e instanceof ErrorHelpi && e.estado === 409,
+  );
 });

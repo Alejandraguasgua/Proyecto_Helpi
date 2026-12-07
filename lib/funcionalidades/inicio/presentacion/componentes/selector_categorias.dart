@@ -1,15 +1,12 @@
 import 'package:flutter/material.dart';
 
 import '../../../../nucleo/tema/colores_app.dart';
+import '../../../../nucleo/servicios/catalogo_categorias.dart';
 
-const categoriasInicio = <String, IconData>{
-  'Todas': Icons.apps_rounded,
-  'Soporte técnico': Icons.computer_outlined,
-  'Tutorías': Icons.menu_book_outlined,
-  'Reparaciones': Icons.handyman_outlined,
-  'Hogar': Icons.chair_outlined,
-  'Mascotas': Icons.pets_outlined,
-  'Mudanzas': Icons.local_shipping_outlined,
+/// Categorías del inicio (las configura el administrador).
+Map<String, IconData> get categoriasInicio => {
+  for (final categoria in CatalogoCategorias.conTodas)
+    categoria: CatalogoCategorias.icono(categoria),
 };
 
 class SelectorCategorias extends StatelessWidget {

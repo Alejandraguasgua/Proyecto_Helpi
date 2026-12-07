@@ -18,6 +18,8 @@ class BarraSuperiorHelpi extends StatelessWidget {
     this.foto,
     this.guardandoRol = false,
     this.notificacionesSinLeer = 0,
+    this.saldoCentavos,
+    this.alAbrirSaldo,
   });
 
   final int seccion;
@@ -35,6 +37,10 @@ class BarraSuperiorHelpi extends StatelessWidget {
 
   /// Número que aparece sobre la campanita (0 = no se muestra).
   final int notificacionesSinLeer;
+
+  /// Saldo disponible; se muestra en pequeño solo en el rol de prestador.
+  final int? saldoCentavos;
+  final VoidCallback? alAbrirSaldo;
 
   @override
   Widget build(BuildContext context) {
@@ -104,6 +110,53 @@ class BarraSuperiorHelpi extends StatelessWidget {
                     ),
                   ),
                 ),
+
+                if (rol == 'prestador' && saldoCentavos != null)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 4),
+                    child: Tooltip(
+                      message: 'Mi saldo',
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(20),
+                        onTap: alAbrirSaldo,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: saldoCentavos! > 0
+                                ? ColoresApp.verdeMenta
+                                : const Color(0xFFFFF1EC),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.account_balance_wallet_outlined,
+                                size: 15,
+                                color: saldoCentavos! > 0
+                                    ? ColoresApp.verdeAzulado
+                                    : ColoresApp.coral,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                '\$${(saldoCentavos! / 100).toStringAsFixed(2)}',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: saldoCentavos! > 0
+                                      ? ColoresApp.azulMarino
+                                      : ColoresApp.coral,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
 
                 IconButton(
                   tooltip: notificacionesSinLeer > 0
