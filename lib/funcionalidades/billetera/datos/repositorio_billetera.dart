@@ -5,13 +5,13 @@ import '../../../nucleo/servicios/cliente_api.dart';
 /// - Al aceptar una solicitud se retiene un % (13%) del valor del servicio.
 /// - Si el servicio se completa, lo retenido se cobra como comisión.
 /// - Si se cancela, lo retenido vuelve al saldo disponible.
-/// - El saldo se recarga con tarjeta mediante Payphone.
+/// - El saldo se recarga con tarjeta (Payphone o el modo de pagos de prueba).
 class RepositorioBilletera {
   final _api = ClienteApi();
 
   Future<Map<String, dynamic>> obtener() => _api.enviar('GET', '/billetera');
 
-  /// Prepara el pago en Payphone y devuelve la dirección del formulario de pago.
+  /// Prepara el pago y devuelve la dirección del formulario de pago.
   Future<String> crearRecarga(int montoCentavos) async {
     final respuesta = await _api.enviar(
       'POST',

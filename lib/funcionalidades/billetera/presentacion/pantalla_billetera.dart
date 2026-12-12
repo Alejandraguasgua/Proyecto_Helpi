@@ -27,6 +27,9 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
   final _otroMonto = TextEditingController();
 
   Map<String, dynamic>? _datos;
+
+  /// 'prueba' (tarjetas de prueba, sin dinero real), 'payphone' o null.
+  bool get _modoPrueba => _datos?['modoPago'] == 'prueba';
   Object? _error;
   bool _cargando = true;
   bool _pagando = false;
@@ -108,7 +111,7 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
 
       aviso(
         context,
-        'Completa el pago en la página de Payphone. '
+        'Completa el pago en la página que se abrió. '
         'Tu saldo se actualizará solo al terminar.',
       );
       _iniciarSondeo();
@@ -121,7 +124,7 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
     }
   }
 
-  /// Después de abrir Payphone, consulta cada 5 s (máx. 3 min) si ya se pagó.
+  /// Después de abrir la página de pago, consulta cada 5 s (máx. 3 min) si ya se pagó.
   void _iniciarSondeo() {
     _sondeo?.cancel();
     var intentos = 0;
@@ -312,7 +315,7 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
           const SizedBox(width: 12),
           const Expanded(
             child: Text(
-              'Tienes un pago en proceso. Si ya pagaste en Payphone, '
+              'Tienes un pago en proceso. Si ya pagaste, '
               'toca Actualizar para ver tu saldo.',
             ),
           ),
@@ -391,11 +394,15 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
             ),
           ),
           const SizedBox(height: 8),
-          const Text(
-            'El pago se hace en la página segura de Payphone con tarjeta '
-            'Visa o Mastercard, o con tu saldo Payphone. Al terminar vuelves '
-            'a Helpi y tu saldo se actualiza solo.',
-            style: TextStyle(fontSize: 12, color: ColoresApp.grisOscuro),
+          Text(
+            _modoPrueba
+                ? 'Modo de prueba: no se cobra dinero real. Usa la tarjeta '
+                      '4111 1111 1111 1111, cualquier fecha futura y cualquier '
+                      'CVV. Al terminar vuelves a Helpi y tu saldo se actualiza solo.'
+                : 'El pago se hace en la página segura de Payphone con tarjeta '
+                      'Visa o Mastercard, o con tu saldo Payphone. Al terminar vuelves '
+                      'a Helpi y tu saldo se actualiza solo.',
+            style: const TextStyle(fontSize: 12, color: ColoresApp.grisOscuro),
           ),
         ],
       ),

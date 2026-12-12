@@ -3078,7 +3078,7 @@ class ServicioHelpi {
   ) {
     exigir(
       pasarela,
-      'Los pagos con Payphone no están configurados en el servidor (faltan PAYPHONE_TOKEN y PAYPHONE_STORE_ID).',
+      'Los pagos no están configurados en el servidor. Pon PAGOS_MODO=prueba en el .env para usar tarjetas de prueba, o configura PAYPHONE_TOKEN y PAYPHONE_STORE_ID.',
       503,
     );
     exigir(
@@ -3107,13 +3107,13 @@ class ServicioHelpi {
       correo: correo ?? null,
     });
 
-    exigir(pago?.url, 'Payphone no devolvió el enlace de pago.', 502);
+    exigir(pago?.url, 'La pasarela de pago no devolvió el enlace de pago.', 502);
 
     await this.almacen.set(`recargas/${id}`, {
       id,
       uid,
       montoCentavos,
-      pasarela: 'payphone',
+      pasarela: pasarela.modo ?? 'payphone',
       paymentId: pago.paymentId ?? null,
       estado: 'pendiente',
       creada: this.reloj().toISOString(),
@@ -3181,11 +3181,11 @@ class ServicioHelpi {
         autorizacion: respuesta.authorizationCode ?? null,
         medioPago: respuesta.cardBrand
           ? `${respuesta.cardBrand} •••• ${respuesta.lastDigits ?? ''}`.trim()
-          : 'Payphone',
+          : (pasarela.nombre ?? 'Payphone'),
         disponible: monto,
         recargado: monto,
         montoCentavos: monto,
-        descripcion: `Recarga de saldo con Payphone${
+        descripcion: `Recarga de saldo con ${pasarela.nombre ?? 'Payphone'}${
           respuesta.cardBrand ? ` (${respuesta.cardBrand} ${respuesta.lastDigits ?? ''})`.replace(' )', ')') : ''
         }`,
         ahoraIso,
@@ -3208,7 +3208,7 @@ class ServicioHelpi {
           'Comprobante de recarga',
           `<p>Recargaste <b>${dolares(monto)}</b> a tu saldo de Helpi.</p>` +
             `<p>N.º de comprobante: ${id}<br>Autorización: ${respuesta.authorizationCode ?? '—'}<br>` +
-            `Medio de pago: ${respuesta.cardBrand ?? 'Payphone'} ${respuesta.lastDigits ?? ''}</p>`,
+            `Medio de pago: ${respuesta.cardBrand ?? pasarela.nombre ?? 'Payphone'} ${respuesta.lastDigits ?? ''}</p>`,
         );
       }
       return resultado;

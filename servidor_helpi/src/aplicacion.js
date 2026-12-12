@@ -15,6 +15,15 @@ const {
 
 const integraciones = require('./integraciones');
 const { crearPasarelaPayphone } = require('./pagos_payphone');
+const { crearPasarelaPrueba } = require('./pagos_prueba');
+
+/** PAGOS_MODO=prueba usa tarjetas de prueba; si no, Payphone (si está configurado). */
+function elegirPasarela() {
+  if (String(process.env.PAGOS_MODO || '').trim().toLowerCase() === 'prueba') {
+    return crearPasarelaPrueba();
+  }
+  return crearPasarelaPayphone();
+}
 const { crearCorreo, crearSms } = require('./mensajeria');
 const { crearRuteador } = require('./rutas');
 
@@ -22,7 +31,7 @@ function crearAplicacion({
   almacen,
   auth,
   db,
-  pasarela = crearPasarelaPayphone(),
+  pasarela = elegirPasarela(),
   correo = crearCorreo(),
   sms = crearSms(),
   ruteador = crearRuteador(),
@@ -31,6 +40,11 @@ function crearAplicacion({
   const servicio = new ServicioHelpi(almacen, undefined, { correo, sms });
 
   aplicacion.disable('x-powered-by');
+
+  // Página de pago del modo de prueba (solo existe con PAGOS_MODO=prueba).
+  // Va ANTES del filtro de orígenes: es una página del propio servidor y su
+  // formulario se envía desde localhost:3000, no desde la app.
+  pasarela?.registrarRutas?.(aplicacion, express);
 
   const origenes = (
     process.env.CORS_ORIGINS || 'http://localhost:5000'
@@ -543,9 +557,11 @@ function crearAplicacion({
 
   // --- Billetera: saldo, recargas con Payphone y movimientos ---
 
-  registrarRuta('get', '/billetera', (solicitud) =>
-    servicio.obtenerBilletera(solicitud.usuario.uid),
-  );
+  registrarRuta('get', '/billetera', async (solicitud) => ({
+    ...(await servicio.obtenerBilletera(solicitud.usuario.uid)),
+    // 'prueba' | 'payphone' | null (sin pagos configurados)
+    modoPago: pasarela ? (pasarela.modo ?? 'payphone') : null,
+  }));
 
   registrarRuta('post', '/billetera/recargas', (solicitud) =>
     servicio.crearRecarga(
