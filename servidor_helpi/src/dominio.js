@@ -144,6 +144,31 @@ function puedeSerPrestador(perfil, esAdmin = false) {
   return esAdmin === true || esProveedorAprobado(perfil);
 }
 
+/**
+ * Indica si el prestador está disponible para recibir y aceptar nuevas solicitudes.
+ * Para mantener compatibilidad con usuarios existentes que aún no tienen este campo,
+ * únicamente se considera no disponible cuando es explícitamente `false`.
+ */
+function estaDisponibleParaTrabajar(perfil) {
+  return perfil?.disponibleParaTrabajar !== false;
+}
+
+const ORDENES_SOLICITUD_VALIDOS = [
+  'recientes',
+  'cercanas',
+  'mayor_monto',
+  'menor_monto',
+  'fecha_servicio',
+];
+
+function compararTextoExacto(a, b) {
+  const sa = String(a || '');
+  const sb = String(b || '');
+  if (sa < sb) return -1;
+  if (sa > sb) return 1;
+  return 0;
+}
+
 /** Valida una cédula ecuatoriana (10 dígitos, provincia y dígito verificador). */
 function cedulaEcuatorianaValida(cedula) {
   if (!/^[0-9]{10}$/.test(cedula)) return false;
@@ -286,6 +311,41 @@ function imagenDocumento(base64) {
 }
 const ESTADOS_REPORTE_ATENDIDO = new Set(['resuelto', 'descartado']);
 
+const MOTIVOS_RECLAMO_VALIDOS = Object.freeze([
+  'Incumplimiento del servicio',
+  'Trabajo incompleto o defectuoso',
+  'Inasistencia',
+  'Problemas con la finalización',
+  'Problemas con el pago acordado',
+  'Otro',
+]);
+
+const SET_MOTIVOS_RECLAMO_VALIDOS = new Set(MOTIVOS_RECLAMO_VALIDOS);
+const ESTADOS_RECLAMO = new Set(['abierto', 'resuelto', 'rechazado']);
+const ESTADOS_RECLAMO_CERRADO = new Set(['resuelto', 'rechazado']);
+const ESTADOS_SERVICIO_RECLAMABLES = new Set([
+  'Aceptada',
+  'En Proceso',
+  'Completada',
+  'Cancelada',
+]);
+
+function vistaReclamoAutor(reclamo) {
+  return {
+    id: reclamo.id,
+    solicitudId: reclamo.solicitudId,
+    autorUid: reclamo.autorUid,
+    rolAutor: reclamo.rolAutor,
+    motivo: reclamo.motivo,
+    descripcion: reclamo.descripcion,
+    estado: reclamo.estado,
+    justificacionAdmin: reclamo.justificacionAdmin ?? null,
+    creadoEn: reclamo.creadoEn,
+    actualizadoEn: reclamo.actualizadoEn,
+    atendidoEn: reclamo.atendidoEn ?? null,
+  };
+}
+
 function coordenadas(valor) {
   exigir(
     valor &&
@@ -391,6 +451,7 @@ class ServicioHelpi {
     this.reloj = reloj;
     this.correo = opciones.correo ?? null;
     this.sms = opciones.sms ?? null;
+    this.notificadorPush = opciones.notificadorPush ?? null;
   }
 
   /** Envía un correo sin bloquear ni romper la operación si falla. */
@@ -544,6 +605,15 @@ class ServicioHelpi {
           0,
           150,
         );
+      }
+
+      if (datos.disponibleParaTrabajar !== undefined) {
+        exigir(
+          typeof datos.disponibleParaTrabajar === 'boolean',
+          'La disponibilidad para trabajar debe ser verdadero o falso.',
+          400,
+        );
+        camposPermitidos.disponibleParaTrabajar = datos.disponibleParaTrabajar;
       }
 
       if (datos.habilidades !== undefined) {
@@ -822,6 +892,46 @@ class ServicioHelpi {
     return solicitud;
   }
 
+  _metadatosCalificacionParaUsuario(solicitud, uid) {
+    const esSolicitante = solicitud.solicitanteUid === uid;
+    const esPrestador = solicitud.prestadorUid === uid;
+
+    if (!esSolicitante && !esPrestador) {
+      return {
+        puedeCalificar: false,
+        yaCalifico: false,
+        rolDestinoCalificacion: null,
+        destinoCalificacionUid: null,
+        miCalificacion: null,
+      };
+    }
+
+    const yaCalifico = esSolicitante
+      ? solicitud.calificadaPorSolicitante === true
+      : solicitud.calificadaPorPrestador === true;
+    const miCalificacion = esSolicitante
+      ? (solicitud.calificacionSolicitante ?? null)
+      : (solicitud.calificacionPrestador ?? null);
+    const destinoCalificacionUid = esSolicitante
+      ? (solicitud.prestadorUid ?? null)
+      : (solicitud.solicitanteUid ?? null);
+    const rolDestinoCalificacion = esSolicitante ? 'prestador' : 'solicitante';
+    const puedeCalificar =
+      solicitud.estado === 'Completada' &&
+      !yaCalifico &&
+      typeof destinoCalificacionUid === 'string' &&
+      destinoCalificacionUid.trim().length > 0 &&
+      destinoCalificacionUid !== uid;
+
+    return {
+      puedeCalificar,
+      yaCalifico,
+      rolDestinoCalificacion,
+      destinoCalificacionUid,
+      miCalificacion,
+    };
+  }
+
   async obtener(uid, identificador) {
     await this.perfil(uid);
 
@@ -845,7 +955,10 @@ class ServicioHelpi {
       403,
     );
 
-    return solicitud;
+    return {
+      ...solicitud,
+      ...this._metadatosCalificacionParaUsuario(solicitud, uid),
+    };
   }
 
   async listar(uid, filtros = {}) {
@@ -915,7 +1028,7 @@ class ServicioHelpi {
         : 'recientes';
 
     exigir(
-      ['recientes', 'fecha_servicio'].includes(orden),
+      ORDENES_SOLICITUD_VALIDOS.includes(orden),
       'Selecciona un criterio de ordenamiento válido.',
       400,
     );
@@ -929,7 +1042,42 @@ class ServicioHelpi {
       400,
     );
 
-    let cursorOrden = null;
+    const tieneLatitud =
+      filtros.latitud != null && String(filtros.latitud).trim() !== '';
+    const tieneLongitud =
+      filtros.longitud != null && String(filtros.longitud).trim() !== '';
+
+    exigir(
+      tieneLatitud === tieneLongitud,
+      'Debes indicar tanto la latitud como la longitud de referencia.',
+      400,
+    );
+
+    const punto = tieneLatitud
+      ? coordenadas({
+          latitud: Number(filtros.latitud),
+          longitud: Number(filtros.longitud),
+        })
+      : null;
+
+    exigir(
+      orden !== 'cercanas' || punto !== null,
+      'Para ordenar por cercanía debes seleccionar una ubicación de referencia.',
+      400,
+    );
+
+    const radio =
+      filtros.radio != null && String(filtros.radio).trim() !== ''
+        ? Number(filtros.radio)
+        : 25;
+
+    exigir(
+      Number.isFinite(radio) && radio > 0 && radio <= 100,
+      'El radio debe ser mayor de 0 y de hasta 100 km.',
+      400,
+    );
+
+    let cursorValor = null;
     let cursorId = null;
 
     if (filtros.cursor != null && String(filtros.cursor).trim() !== '') {
@@ -940,31 +1088,41 @@ class ServicioHelpi {
         400,
       );
 
-      [cursorOrden, cursorId] = partes;
-      const fechaCursor = new Date(cursorOrden);
-
+      const [valorCrudo, idCrudo] = partes;
       exigir(
-        Number.isFinite(fechaCursor.getTime()) &&
-          /^[A-Za-z0-9_-]{1,150}$/.test(cursorId),
+        /^[A-Za-z0-9_-]{1,150}$/.test(idCrudo),
         'El cursor de paginación no es válido.',
         400,
       );
+
+      if (orden === 'recientes' || orden === 'fecha_servicio') {
+        const fechaCursor = new Date(valorCrudo);
+        exigir(
+          Number.isFinite(fechaCursor.getTime()),
+          'El cursor de paginación no es válido.',
+          400,
+        );
+        cursorValor = valorCrudo;
+      } else if (orden === 'mayor_monto' || orden === 'menor_monto') {
+        const montoCursor = Number(valorCrudo);
+        exigir(
+          Number.isSafeInteger(montoCursor) && montoCursor >= 0,
+          'El cursor de paginación no es válido.',
+          400,
+        );
+        cursorValor = montoCursor;
+      } else if (orden === 'cercanas') {
+        const distCursor = Number(valorCrudo);
+        exigir(
+          Number.isFinite(distCursor) && distCursor >= 0,
+          'El cursor de paginación no es válido.',
+          400,
+        );
+        cursorValor = distCursor;
+      }
+
+      cursorId = idCrudo;
     }
-
-    const punto =
-      filtros.latitud != null
-        ? coordenadas({
-            latitud: Number(filtros.latitud),
-            longitud: Number(filtros.longitud),
-          })
-        : null;
-
-    const radio = Number(filtros.radio ?? 25);
-
-    exigir(
-      Number.isFinite(radio) && radio > 0 && radio <= 100,
-      'El radio debe ser mayor de 0 y de hasta 100 km.',
-    );
 
     const esMisServicios =
       campo === 'solicitanteUid' || campo === 'prestadorUid';
@@ -982,25 +1140,30 @@ class ServicioHelpi {
         ciudadNormalizada: ciudadFiltro,
         prefijoTitulo,
         orden,
-        cursorOrden,
+        cursorOrden: cursorValor,
         cursorId,
         limite,
       });
     }
 
-    const pagina = await this.almacen.list(
-      'solicitudes',
-      campo,
-      valor,
-    );
+    const pagina =
+      campo === 'estado' &&
+      valor === 'Publicada' &&
+      typeof this.almacen.listSolicitudesPublicadas === 'function'
+        ? await this.almacen.listSolicitudesPublicadas({
+            ciudadNormalizada: ciudadFiltro,
+            categoria: categoriaFiltro,
+            orden,
+          })
+        : await this.almacen.list('solicitudes', campo, valor);
 
     const ocultas =
       campo === 'estado'
-        ? await this.almacen.list('ocultas', 'uid', uid)
-        : { datos: [] };
+        ? await this.listarTodo('ocultas', 'uid', uid)
+        : [];
 
     const identificadoresOcultos = new Set(
-      ocultas.datos.map((elemento) => elemento.solicitudId),
+      ocultas.map((elemento) => elemento.solicitudId),
     );
 
     // 1. Filtrar primero por todos los criterios combinados antes de ordenar y paginar
@@ -1042,73 +1205,137 @@ class ServicioHelpi {
           campo !== 'estado' ||
           new Date(solicitud.fechaServicio) > this.reloj(),
       )
-      .map((solicitud) => ({
-        ...solicitud,
-        distanciaKm: punto
-          ? distanciaKm(punto, solicitud.ubicacion)
-          : null,
-      }))
+      .map((solicitud) => {
+        let dist = null;
+        if (
+          punto &&
+          solicitud.ubicacion &&
+          Number.isFinite(Number(solicitud.ubicacion.latitud)) &&
+          Number.isFinite(Number(solicitud.ubicacion.longitud))
+        ) {
+          dist = distanciaKm(punto, {
+            latitud: Number(solicitud.ubicacion.latitud),
+            longitud: Number(solicitud.ubicacion.longitud),
+          });
+        }
+        return {
+          ...solicitud,
+          distanciaKm: dist,
+        };
+      })
       .filter(
         (solicitud) =>
-          !punto || solicitud.distanciaKm <= radio,
+          !punto ||
+          (solicitud.distanciaKm !== null && solicitud.distanciaKm <= radio),
       );
 
-    // 2. Ordenar de forma determinística (fecha + id)
+    // 2. Ordenar de forma determinística con `id` como desempate
     filtrados.sort((primera, segunda) => {
-      if (punto && !filtros.orden) {
-        const difDistancia = primera.distanciaKm - segunda.distanciaKm;
+      if (orden === 'cercanas') {
+        const difDistancia =
+          (primera.distanciaKm ?? Number.POSITIVE_INFINITY) -
+          (segunda.distanciaKm ?? Number.POSITIVE_INFINITY);
         if (difDistancia !== 0) return difDistancia;
+        return compararTextoExacto(primera.id, segunda.id);
+      }
+
+      if (orden === 'mayor_monto') {
+        const difMonto =
+          (Number(segunda.montoCentavos) || 0) -
+          (Number(primera.montoCentavos) || 0);
+        if (difMonto !== 0) return difMonto;
+        return compararTextoExacto(segunda.id, primera.id);
+      }
+
+      if (orden === 'menor_monto') {
+        const difMonto =
+          (Number(primera.montoCentavos) || 0) -
+          (Number(segunda.montoCentavos) || 0);
+        if (difMonto !== 0) return difMonto;
+        return compararTextoExacto(primera.id, segunda.id);
       }
 
       if (orden === 'fecha_servicio') {
-        const cmpFecha = String(primera.fechaServicio || '').localeCompare(
-          String(segunda.fechaServicio || ''),
+        const cmpFecha = compararTextoExacto(
+          primera.fechaServicio,
+          segunda.fechaServicio,
         );
         if (cmpFecha !== 0) return cmpFecha;
-        return String(primera.id || '').localeCompare(
-          String(segunda.id || ''),
-        );
+        return compararTextoExacto(primera.id, segunda.id);
       }
 
-      const cmpCreada = String(segunda.creada || '').localeCompare(
-        String(primera.creada || ''),
-      );
+      const cmpCreada = compararTextoExacto(segunda.creada, primera.creada);
       if (cmpCreada !== 0) return cmpCreada;
-      return String(segunda.id || '').localeCompare(
-        String(primera.id || ''),
-      );
+      return compararTextoExacto(segunda.id, primera.id);
     });
 
     // 3. Aplicar cursor estable después de filtrar y ordenar
-    const trasCursor = cursorOrden
-      ? filtrados.filter((solicitud) => {
-          if (orden === 'fecha_servicio') {
+    const trasCursor =
+      cursorValor !== null && cursorId !== null
+        ? filtrados.filter((solicitud) => {
+            const idActual = String(solicitud.id || '');
+
+            if (orden === 'cercanas') {
+              const distActual =
+                solicitud.distanciaKm ?? Number.POSITIVE_INFINITY;
+              return (
+                distActual > cursorValor ||
+                (distActual === cursorValor && idActual > cursorId)
+              );
+            }
+
+            if (orden === 'mayor_monto') {
+              const montoActual = Number(solicitud.montoCentavos) || 0;
+              return (
+                montoActual < cursorValor ||
+                (montoActual === cursorValor && idActual < cursorId)
+              );
+            }
+
+            if (orden === 'menor_monto') {
+              const montoActual = Number(solicitud.montoCentavos) || 0;
+              return (
+                montoActual > cursorValor ||
+                (montoActual === cursorValor && idActual > cursorId)
+              );
+            }
+
+            if (orden === 'fecha_servicio') {
+              const fechaActual = String(solicitud.fechaServicio || '');
+              return (
+                fechaActual > cursorValor ||
+                (fechaActual === cursorValor && idActual > cursorId)
+              );
+            }
+
+            const creadaActual = String(solicitud.creada || '');
             return (
-              solicitud.fechaServicio > cursorOrden ||
-              (solicitud.fechaServicio === cursorOrden &&
-                solicitud.id > cursorId)
+              creadaActual < cursorValor ||
+              (creadaActual === cursorValor && idActual < cursorId)
             );
-          }
-          return (
-            solicitud.creada < cursorOrden ||
-            (solicitud.creada === cursorOrden &&
-              solicitud.id < cursorId)
-          );
-        })
-      : filtrados;
+          })
+        : filtrados;
 
     const datos = trasCursor.slice(0, limite);
     const ultimo = datos.at(-1);
-    const campoCursor =
-      ultimo &&
-      (orden === 'fecha_servicio'
-        ? ultimo.fechaServicio
-        : ultimo.creada);
+
+    let campoCursor = null;
+    if (ultimo) {
+      if (orden === 'cercanas') {
+        campoCursor = String(ultimo.distanciaKm);
+      } else if (orden === 'mayor_monto' || orden === 'menor_monto') {
+        campoCursor = String(Number(ultimo.montoCentavos) || 0);
+      } else if (orden === 'fecha_servicio') {
+        campoCursor = String(ultimo.fechaServicio || '');
+      } else {
+        campoCursor = String(ultimo.creada || '');
+      }
+    }
 
     return {
       datos,
       siguienteCursor:
-         datos.length === limite && ultimo
+        trasCursor.length > limite && datos.length === limite && ultimo
           ? `${campoCursor}|${ultimo.id}`
           : null,
     };
@@ -1304,6 +1531,11 @@ class ServicioHelpi {
           perfil.rol === 'prestador' && !esSolicitante,
           'Debes actuar como prestador de otra persona.',
           403,
+        );
+        exigir(
+          estaDisponibleParaTrabajar(perfil),
+          'Actualmente estás marcado como no disponible para trabajar. Activa tu disponibilidad para aceptar nuevas solicitudes.',
+          409,
         );
 
         exigir(
@@ -1509,20 +1741,56 @@ class ServicioHelpi {
            }
 
            if (accion === 'confirmar') {
-                          for (const destinatario of [solicitud.solicitanteUid]) {
-               avisosParaCrear.push({
-                 id: `notif_${identificador}_calificar_${destinatario}`,
-                 uid: destinatario,
-                 destinatarioUid: destinatario,
-                 solicitudId: identificador,
-                 servicioTitulo: tituloServicio,
-                 tipo: 'calificar_servicio',
-                 titulo: 'Califica tu experiencia',
-                 mensaje: `¿Cómo te fue con "${tituloServicio}"? Deja tu calificación.`,
-                 leida: false,
-                 fechaLectura: null,
-                 creada: ahoraIso,
-               });
+             const perfilSolicitante = await transaccion.get(
+               `usuarios/${solicitud.solicitanteUid}`,
+             );
+             const perfilPrestador = solicitud.prestadorUid
+               ? await transaccion.get(`usuarios/${solicitud.prestadorUid}`)
+               : null;
+
+             const nombreSolicitante = String(
+               perfilSolicitante?.nombre || 'el solicitante',
+             ).trim();
+             const nombrePrestador = String(
+               perfilPrestador?.nombre || 'el prestador',
+             ).trim();
+
+             const invitaciones = [
+               {
+                 destinatario: solicitud.solicitanteUid,
+                 mensaje: `Califica el servicio realizado por ${nombrePrestador}.`,
+               },
+               ...(solicitud.prestadorUid &&
+               solicitud.prestadorUid !== solicitud.solicitanteUid
+                 ? [
+                     {
+                       destinatario: solicitud.prestadorUid,
+                       mensaje: `Califica tu experiencia con ${nombreSolicitante}.`,
+                     },
+                   ]
+                 : []),
+             ];
+
+             for (const invitacion of invitaciones) {
+               const idCalificar = `notif_${identificador}_calificar_${invitacion.destinatario}`;
+               const yaExisteCalificar = await transaccion.get(
+                 `notificaciones/${idCalificar}`,
+               );
+               if (!yaExisteCalificar) {
+                 avisosParaCrear.push({
+                   id: idCalificar,
+                   uid: invitacion.destinatario,
+                   destinatarioUid: invitacion.destinatario,
+                   solicitudId: identificador,
+                   servicioTitulo: tituloServicio,
+                   tipo: 'calificar_servicio',
+                   titulo: '¿Cómo fue tu experiencia?',
+                   mensaje: invitacion.mensaje,
+                   leida: false,
+                   fechaLectura: null,
+                   creada: ahoraIso,
+                 });
+               }
              }
            }
 
@@ -1865,44 +2133,75 @@ class ServicioHelpi {
         409,
       );
 
+      const esSolicitante = solicitud.solicitanteUid === uid;
+      const esPrestador = solicitud.prestadorUid === uid;
+
       exigir(
-        solicitud.solicitanteUid === uid,
-        'Solo la persona solicitante puede calificar al prestador del servicio.',
+        esSolicitante || esPrestador,
+        'No tienes autorización para calificar este servicio.',
         403,
       );
 
-      const destino = solicitud.prestadorUid;
+      const rolAutor = esSolicitante ? 'solicitante' : 'prestador';
+      const rolDestino = esSolicitante ? 'prestador' : 'solicitante';
+      const destino = esSolicitante
+        ? solicitud.prestadorUid
+        : solicitud.solicitanteUid;
 
       exigir(
         typeof destino === 'string' && destino.trim().length > 0,
-        'Este servicio no tiene un prestador asignado.',
+        esSolicitante
+          ? 'Este servicio no tiene un prestador asignado.'
+          : 'Este servicio no tiene un solicitante válido.',
         409,
+      );
+
+      exigir(
+        destino !== uid,
+        'No puedes calificarte a ti mismo.',
+        403,
       );
 
       const clave = `calificaciones/${identificador}_${uid}`;
       const anterior = await transaccion.get(clave);
+      const yaCalificadaEnSolicitud = esSolicitante
+        ? solicitud.calificadaPorSolicitante === true
+        : solicitud.calificadaPorPrestador === true;
 
       exigir(
-        !anterior && !solicitud.calificadaPorSolicitante,
+        !anterior && !yaCalificadaEnSolicitud,
         'Ya calificaste este servicio. Solo se permite una calificación por solicitud.',
         409,
       );
 
-      const receptor = await transaccion.get(
-        `usuarios/${destino}`,
-      );
+      const [receptor, bloqueoDelOtro, bloqueoMio] = await Promise.all([
+        transaccion.get(`usuarios/${destino}`),
+        transaccion.get(`bloqueos/${destino}_${uid}`),
+        transaccion.get(`bloqueos/${uid}_${destino}`),
+      ]);
 
       exigir(
-        receptor,
-        'El perfil del prestador no existe.',
+        receptor && !estaSuspendido(receptor, this.reloj()),
+        esSolicitante
+          ? 'El perfil del prestador no existe.'
+          : 'El perfil del solicitante no existe.',
         404,
       );
 
+      exigir(
+        !bloqueoDelOtro && !bloqueoMio,
+        'No puedes calificar a este usuario.',
+        403,
+      );
+
+      const etiquetaAutorPorDefecto = esSolicitante
+        ? 'Solicitante'
+        : 'Prestador';
       const nombreCompleto = String(
-        perfilAutor?.nombre || 'Solicitante',
+        perfilAutor?.nombre || etiquetaAutorPorDefecto,
       ).trim();
       const autorNombre =
-        nombreCompleto.split(/\s+/)[0] || 'Solicitante';
+        nombreCompleto.split(/\s+/)[0] || etiquetaAutorPorDefecto;
 
       const calificacion = {
         id: `${identificador}_${uid}`,
@@ -1910,6 +2209,8 @@ class ServicioHelpi {
         autorUid: uid,
         autorNombre,
         destinoUid: destino,
+        rolAutor,
+        rolDestino,
         estrellas: datos.estrellas,
         comentario,
         tituloSolicitud: solicitud.titulo ?? '',
@@ -1917,33 +2218,64 @@ class ServicioHelpi {
         creada: ahoraIso,
       };
 
-      const cantidad =
-        (receptor.totalCalificaciones ?? 0) + 1;
+      const resumenCalificacion = {
+        id: calificacion.id,
+        estrellas: calificacion.estrellas,
+        comentario: calificacion.comentario,
+        creada: calificacion.creada,
+      };
 
-      const suma =
-        (receptor.sumaCalificaciones ?? 0) +
-        datos.estrellas;
+      let camposReceptorActualizados;
+      if (rolDestino === 'prestador') {
+        const cantidad =
+          (receptor.totalCalificacionesPrestador ??
+            receptor.totalCalificaciones ??
+            0) + 1;
+        const suma =
+          (receptor.sumaCalificacionesPrestador ??
+            receptor.sumaCalificaciones ??
+            0) + datos.estrellas;
+        const promedio = Number((suma / cantidad).toFixed(2));
 
-      const promedio = Number((suma / cantidad).toFixed(2));
+        camposReceptorActualizados = {
+          totalCalificaciones: cantidad,
+          sumaCalificaciones: suma,
+          promedio,
+          totalCalificacionesPrestador: cantidad,
+          sumaCalificacionesPrestador: suma,
+          promedioPrestador: promedio,
+        };
+      } else {
+        const cantidad = (receptor.totalCalificacionesSolicitante ?? 0) + 1;
+        const suma =
+          (receptor.sumaCalificacionesSolicitante ?? 0) + datos.estrellas;
+        const promedio = Number((suma / cantidad).toFixed(2));
+
+        camposReceptorActualizados = {
+          totalCalificacionesSolicitante: cantidad,
+          sumaCalificacionesSolicitante: suma,
+          promedioSolicitante: promedio,
+        };
+      }
 
       transaccion.set(clave, calificacion);
 
       transaccion.set(`solicitudes/${identificador}`, {
         ...solicitud,
-        calificadaPorSolicitante: true,
-        calificacionSolicitante: {
-          id: calificacion.id,
-          estrellas: calificacion.estrellas,
-          comentario: calificacion.comentario,
-          creada: calificacion.creada,
-        },
+        ...(esSolicitante
+          ? {
+              calificadaPorSolicitante: true,
+              calificacionSolicitante: resumenCalificacion,
+            }
+          : {
+              calificadaPorPrestador: true,
+              calificacionPrestador: resumenCalificacion,
+            }),
       });
 
       transaccion.set(`usuarios/${destino}`, {
         ...receptor,
-        totalCalificaciones: cantidad,
-        sumaCalificaciones: suma,
-        promedio,
+        ...camposReceptorActualizados,
       });
 
       transaccion.set(`notificaciones/notif_${calificacion.id}_calificacion`, {
@@ -1962,6 +2294,106 @@ class ServicioHelpi {
     });
   }
 
+  async obtenerPerfilPublico(uidConsulta, destinoUid, { rol } = {}) {
+    await this.perfil(uidConsulta);
+
+    const rolConsultado =
+      rol != null && String(rol).trim() !== ''
+        ? String(rol).trim().toLowerCase()
+        : 'prestador';
+
+    exigir(
+      rolConsultado === 'solicitante' || rolConsultado === 'prestador',
+      'El rol consultado debe ser "solicitante" o "prestador".',
+      400,
+    );
+
+    const perfil = await this.almacen.get(`usuarios/${destinoUid}`);
+
+    exigir(
+      perfil && !estaSuspendido(perfil, this.reloj()),
+      'El perfil no está disponible.',
+      404,
+    );
+
+    const esPropio = uidConsulta === destinoUid;
+    let bloqueadoPorMi = false;
+
+    if (!esPropio) {
+      const [bloqueoDelOtro, bloqueoMio] = await Promise.all([
+        this.almacen.get(`bloqueos/${destinoUid}_${uidConsulta}`),
+        this.almacen.get(`bloqueos/${uidConsulta}_${destinoUid}`),
+      ]);
+
+      exigir(
+        !bloqueoDelOtro,
+        'No puedes consultar este perfil.',
+        403,
+      );
+
+      bloqueadoPorMi = Boolean(bloqueoMio);
+    }
+
+    const campoPropietario =
+      rolConsultado === 'solicitante' ? 'solicitanteUid' : 'prestadorUid';
+    const serviciosDelRol = await this.almacen.list(
+      'solicitudes',
+      campoPropietario,
+      destinoUid,
+    );
+    const serviciosCompletados = serviciosDelRol.datos.filter(
+      (s) => s.estado === 'Completada',
+    ).length;
+
+    const promedio =
+      rolConsultado === 'solicitante'
+        ? (perfil.promedioSolicitante ?? null)
+        : (perfil.promedioPrestador ?? perfil.promedio ?? null);
+    const totalCalificaciones =
+      rolConsultado === 'solicitante'
+        ? (perfil.totalCalificacionesSolicitante ?? 0)
+        : (perfil.totalCalificacionesPrestador ??
+          perfil.totalCalificaciones ??
+          0);
+
+    const fechaRegistro =
+      perfil.creado ??
+      perfil.fechaCreacion ??
+      perfil.terminosAceptados?.fechaAceptacion ??
+      null;
+
+    // Lista blanca estricta de campos públicos; nunca expone cédula, documentos,
+    // correo, teléfono, dirección exacta, saldo, movimientos, tokens ni motivos internos.
+    return {
+      uid: perfil.uid ?? destinoUid,
+      rolConsultado,
+      rol: perfil.rol ?? 'solicitante',
+      nombre: perfil.nombre ?? 'Usuario de Helpi',
+      ciudad: perfil.ciudad ?? '',
+      presentacion: perfil.presentacion ?? '',
+      fotoUrl: perfil.fotoUrl ?? '',
+      fotoBase64: perfil.fotoBase64 ?? '',
+      fechaRegistro,
+      telefonoVerificado: perfil.telefonoVerificado === true,
+      proveedorVerificado: perfil.estadoProveedor === 'aprobado',
+      serviciosCompletados,
+      promedio,
+      totalCalificaciones,
+      bloqueadoPorMi,
+      esPropio,
+      ...(rolConsultado === 'prestador'
+        ? {
+            categorias: Array.isArray(perfil.categorias)
+              ? perfil.categorias
+              : [],
+            habilidades: perfil.habilidades ?? '',
+            disponibilidad: perfil.disponibilidad ?? '',
+            disponibleParaTrabajar: perfil.disponibleParaTrabajar !== false,
+          }
+        : {}),
+    };
+  }
+
   async listarCalificacionesPerfil(
     uidConsulta,
     destinoUid,
@@ -1969,15 +2401,37 @@ class ServicioHelpi {
   ) {
     await this.perfil(uidConsulta);
 
+    const rolConsultado =
+      filtros.rol != null && String(filtros.rol).trim() !== ''
+        ? String(filtros.rol).trim().toLowerCase()
+        : 'prestador';
+
+    exigir(
+      rolConsultado === 'solicitante' || rolConsultado === 'prestador',
+      'El rol consultado debe ser "solicitante" o "prestador".',
+      400,
+    );
+
     const receptor = await this.almacen.get(
       `usuarios/${destinoUid}`,
     );
 
     exigir(
       receptor && !estaSuspendido(receptor, this.reloj()),
-      'El perfil del prestador no está disponible.',
+      'El perfil no está disponible.',
       404,
     );
+
+    if (uidConsulta !== destinoUid) {
+      const bloqueoDelOtro = await this.almacen.get(
+        `bloqueos/${destinoUid}_${uidConsulta}`,
+      );
+      exigir(
+        !bloqueoDelOtro,
+        'No puedes consultar este perfil.',
+        403,
+      );
+    }
 
     const limite =
       filtros.limite != null ? Number(filtros.limite) : 10;
@@ -2008,6 +2462,7 @@ class ServicioHelpi {
         destinoUid,
         cursor,
         limite,
+        rolConsultado,
       );
     } else {
       const lista = await this.almacen.list(
@@ -2015,7 +2470,10 @@ class ServicioHelpi {
         'destinoUid',
         destinoUid,
       );
-      const ordenadas = [...lista.datos].sort((a, b) => {
+      const delRol = lista.datos.filter(
+        (item) => (item.rolDestino || 'prestador') === rolConsultado,
+      );
+      const ordenadas = [...delRol].sort((a, b) => {
         const cmpFecha = String(b.creada || '').localeCompare(
           String(a.creada || ''),
         );
@@ -2047,21 +2505,78 @@ class ServicioHelpi {
       };
     }
 
+    // Carga agrupada de fotografías públicas de autores activos en la página actual
+    // (sin consultas repetitivas por reseña y respetando anonimización de eliminados).
+    const uidsAutores = [
+      ...new Set(
+        pagina.datos
+          .filter(
+            (item) =>
+              item.autorUid &&
+              item.autorEliminado !== true &&
+              item.autorNombre !== 'Usuario eliminado',
+          )
+          .map((item) => item.autorUid),
+      ),
+    ];
+
+    const fotosAutores = new Map();
+    if (uidsAutores.length > 0) {
+      const perfilesAutores = await Promise.all(
+        uidsAutores.map((u) => this.almacen.get(`usuarios/${u}`)),
+      );
+      uidsAutores.forEach((u, indice) => {
+        const p = perfilesAutores[indice];
+        if (p && !estaSuspendido(p, this.reloj())) {
+          fotosAutores.set(u, {
+            fotoUrl: p.fotoUrl ?? '',
+            fotoBase64: p.fotoBase64 ?? '',
+          });
+        }
+      });
+    }
+
     // Expone únicamente campos públicos; nunca expone teléfonos, correos ni UIDs privados
-    const resenasPublicas = pagina.datos.map((item) => ({
-      id: item.id,
-      solicitudId: item.solicitudId,
-      autorNombre: item.autorNombre || 'Solicitante',
-      estrellas: item.estrellas,
-      comentario: item.comentario ?? '',
-      tituloSolicitud: item.tituloSolicitud ?? '',
-      categoria: item.categoria ?? '',
-      creada: item.creada ?? null,
-    }));
+    const resenasPublicas = pagina.datos.map((item) => {
+      const eliminado =
+        item.autorEliminado === true ||
+        item.autorNombre === 'Usuario eliminado' ||
+        !item.autorUid;
+      const fotoAutor = !eliminado ? fotosAutores.get(item.autorUid) : null;
+
+      return {
+        id: item.id,
+        solicitudId: item.solicitudId,
+        rolDestino: item.rolDestino || 'prestador',
+        autorNombre: eliminado
+          ? 'Usuario eliminado'
+          : item.autorNombre ||
+            (rolConsultado === 'solicitante' ? 'Prestador' : 'Solicitante'),
+        autorFotoUrl: fotoAutor?.fotoUrl ?? '',
+        autorFotoBase64: fotoAutor?.fotoBase64 ?? '',
+        estrellas: item.estrellas,
+        comentario: item.comentario ?? '',
+        tituloSolicitud: item.tituloSolicitud ?? '',
+        categoria: item.categoria ?? '',
+        creada: item.creada ?? null,
+      };
+    });
+
+    const promedio =
+      rolConsultado === 'solicitante'
+        ? (receptor.promedioSolicitante ?? null)
+        : (receptor.promedioPrestador ?? receptor.promedio ?? null);
+    const totalCalificaciones =
+      rolConsultado === 'solicitante'
+        ? (receptor.totalCalificacionesSolicitante ?? 0)
+        : (receptor.totalCalificacionesPrestador ??
+          receptor.totalCalificaciones ??
+          0);
 
     return {
-      promedio: receptor.promedio ?? null,
-      totalCalificaciones: receptor.totalCalificaciones ?? 0,
+      rol: rolConsultado,
+      promedio,
+      totalCalificaciones,
       datos: resenasPublicas,
       siguienteCursor: pagina.siguienteCursor ?? null,
     };
@@ -2136,18 +2651,20 @@ class ServicioHelpi {
       });
     }
 
-    // 2. Elimina las notificaciones y tokens de dispositivos asociados al UID
+    // 2. Elimina todas las notificaciones y tokens de dispositivos asociados al UID
     const [notificacionesUsuario, dispositivosUsuario] =
       await Promise.all([
-        this.almacen.list('notificaciones', 'uid', uid),
-        this.almacen.list('dispositivos', 'uid', uid),
+        this.listarTodo('notificaciones', 'uid', uid),
+        this.listarTodo('dispositivos', 'uid', uid),
       ]);
 
     if (typeof this.almacen.delete === 'function') {
-      for (const notif of notificacionesUsuario.datos) {
-        await this.almacen.delete(`notificaciones/${notif.id}`);
+      for (const notif of notificacionesUsuario) {
+        if (notif.id) {
+          await this.almacen.delete(`notificaciones/${notif.id}`);
+        }
       }
-      for (const disp of dispositivosUsuario.datos) {
+      for (const disp of dispositivosUsuario) {
         if (disp.id) {
           await this.almacen.delete(`dispositivos/${disp.id}`);
         }
@@ -2203,10 +2720,10 @@ class ServicioHelpi {
     objetivoTipo,
     objetivoId,
     detalle = {},
+    opciones = {},
   ) {
-    const id = randomUUID();
-
-    await this.almacen.set(`acciones_admin/${id}`, {
+    const id = opciones.id ?? randomUUID();
+    const registro = {
       id,
       adminUid: admin.uid,
       adminCorreo: admin.correo ?? null,
@@ -2214,7 +2731,161 @@ class ServicioHelpi {
       objetivoTipo,
       objetivoId,
       detalle,
-      creada: this.reloj().toISOString(),
+      creada: opciones.creada ?? this.reloj().toISOString(),
+    };
+
+    if (opciones.transaccion) {
+      opciones.transaccion.set(`acciones_admin/${id}`, registro);
+      return registro;
+    }
+
+    await this.almacen.set(`acciones_admin/${id}`, registro);
+    return registro;
+  }
+
+  /**
+   * Consulta las preferencias privadas de notificaciones de solicitudes cercanas
+   * del usuario autenticado (nunca expone coordenadas de terceros).
+   */
+  async obtenerPreferenciasNotificaciones(uid) {
+    const usuario = (await this.almacen.get(`usuarios/${uid}`)) || {};
+    const prefs = usuario.preferenciasNotificaciones;
+    if (!prefs || typeof prefs !== 'object') {
+      return {
+        datos: {
+          habilitadas: false,
+          latitud: null,
+          longitud: null,
+          radioKm: 5,
+          ultimaActualizacion: null,
+        },
+      };
+    }
+
+    return {
+      datos: {
+        habilitadas: prefs.habilitadas === true,
+        latitud:
+          typeof prefs.latitud === 'number' && Number.isFinite(prefs.latitud)
+            ? prefs.latitud
+            : null,
+        longitud:
+          typeof prefs.longitud === 'number' && Number.isFinite(prefs.longitud)
+            ? prefs.longitud
+            : null,
+        radioKm: [2, 5, 10, 25, 50, 100].includes(Number(prefs.radioKm))
+          ? Number(prefs.radioKm)
+          : 5,
+        ultimaActualizacion: prefs.ultimaActualizacion ?? null,
+      },
+    };
+  }
+
+  /**
+   * Actualiza de forma segura y atómica las preferencias privadas de avisos
+   * cercanos del usuario autenticado. Si `habilitadas === false`, elimina las
+   * coordenadas remotas y desactiva el índice de búsqueda de destinatarios.
+   */
+  async actualizarPreferenciasNotificaciones(uid, datos = {}) {
+    exigir(
+      datos && typeof datos === 'object',
+      'Faltan las preferencias de notificaciones.',
+      400,
+    );
+
+    const radiosValidos = [2, 5, 10, 25, 50, 100];
+    const fechaServidor = this.reloj().toISOString();
+
+    return this.almacen.atomic(async (transaccion) => {
+      const usuario = (await transaccion.get(`usuarios/${uid}`)) || {};
+      exigir(
+        !estaSuspendido(usuario, this.reloj()),
+        'Esta cuenta está suspendida.',
+        403,
+      );
+
+      const previas =
+        usuario.preferenciasNotificaciones &&
+        typeof usuario.preferenciasNotificaciones === 'object'
+          ? usuario.preferenciasNotificaciones
+          : {};
+
+      const habilitadas =
+        datos.habilitadas !== undefined
+          ? datos.habilitadas
+          : previas.habilitadas === true;
+      exigir(
+        typeof habilitadas === 'boolean',
+        'El estado de notificaciones cercanas debe ser verdadero o falso.',
+        400,
+      );
+
+      const radioValor =
+        datos.radioKm !== undefined
+          ? Number(datos.radioKm)
+          : radiosValidos.includes(Number(previas.radioKm))
+            ? Number(previas.radioKm)
+            : 5;
+      exigir(
+        Number.isInteger(radioValor) && radiosValidos.includes(radioValor),
+        'El radio de búsqueda debe ser 2, 5, 10, 25, 50 o 100 km.',
+        400,
+      );
+
+      let latitud = null;
+      let longitud = null;
+
+      if (habilitadas) {
+        const latRaw =
+          datos.latitud !== undefined ? datos.latitud : previas.latitud;
+        const lngRaw =
+          datos.longitud !== undefined ? datos.longitud : previas.longitud;
+
+        exigir(
+          typeof latRaw === 'number' &&
+            Number.isFinite(latRaw) &&
+            latRaw >= -90 &&
+            latRaw <= 90,
+          'La latitud de referencia no es válida.',
+          400,
+        );
+        exigir(
+          typeof lngRaw === 'number' &&
+            Number.isFinite(lngRaw) &&
+            lngRaw >= -180 &&
+            lngRaw <= 180,
+          'La longitud de referencia no es válida.',
+          400,
+        );
+        exigir(
+          !(latRaw === 0 && lngRaw === 0),
+          'Selecciona una ubicación de referencia válida.',
+          400,
+        );
+
+        latitud = latRaw;
+        longitud = lngRaw;
+      }
+
+      const preferenciasNotificaciones = {
+        habilitadas,
+        latitud,
+        longitud,
+        radioKm: radioValor,
+        ultimaActualizacion: fechaServidor,
+      };
+
+      const actualizado = {
+        ...usuario,
+        uid: usuario.uid ?? uid,
+        preferenciasNotificaciones,
+        avisosCercanosActivos: habilitadas && latitud !== null && longitud !== null,
+        fechaActualizacion: fechaServidor,
+      };
+
+      transaccion.set(`usuarios/${uid}`, actualizado);
+
+      return { datos: preferenciasNotificaciones };
     });
   }
 
@@ -2230,36 +2901,231 @@ class ServicioHelpi {
       mensaje,
       leida: false,
       fechaLectura: null,
-      creada: new Date().toISOString(),
+      creada: this.reloj().toISOString(),
       ...extra,
     });
   }
 
-  /** Avisa a los prestadores de la misma ciudad y categoría. */
+  /**
+   * Notifica a prestadores elegibles por distancia geográfica exacta (Haversine),
+   * radio configurado, categorías profesionales, disponibilidad, bloqueos y
+   * solicitudes ocultas, con idempotencia atómica `notif_zona_<solicitudId>_<uid>`.
+   *
+   * Nota de política de roles: los usuarios con ambos roles que sean prestadores
+   * aprobados (o administradores) con disponibilidad y avisos activos reciben
+   * oportunidades de trabajo aunque su pestaña activa actual sea Solicitante.
+   */
   async notificarPrestadoresZona(solicitud) {
-    const usuarios = await this.listarTodo('usuarios', 'ciudad', solicitud.ciudad);
-    const destinatarios = usuarios
-      .filter(
-        (u) =>
-          u.id !== solicitud.solicitanteUid &&
-          u.rol === 'prestador' &&
-          (esProveedorAprobado(u) || u.esAdmin === true) &&
-          !estaSuspendido(u, this.reloj()) &&
-          (!Array.isArray(u.categorias) ||
-            u.categorias.length === 0 ||
-            u.categorias.includes(solicitud.categoria)),
-      )
-      .slice(0, 200);
+    const ahora = this.reloj();
+    const resumen = { notificadas: 0, omitidas: 0, erroresPush: 0 };
 
-    for (const u of destinatarios) {
-      await this.notificar(
-        u.id,
-        'nueva_solicitud_zona',
-        'Nueva solicitud cerca de ti',
-        `${solicitud.titulo} · ${solicitud.categoria}`,
-        { solicitudId: solicitud.id },
-      );
+    // 14. La solicitud debe estar publicada, vigente y con coordenadas válidas.
+    if (!solicitud || !solicitud.id || solicitud.estado !== 'Publicada') {
+      return resumen;
     }
+    const fechaServicio = Date.parse(solicitud.fechaServicio ?? '');
+    if (Number.isFinite(fechaServicio) && fechaServicio <= ahora.getTime()) {
+      return resumen;
+    }
+    const ubicacionSol = solicitud.ubicacion;
+    if (
+      !ubicacionSol ||
+      typeof ubicacionSol.latitud !== 'number' ||
+      typeof ubicacionSol.longitud !== 'number' ||
+      !Number.isFinite(ubicacionSol.latitud) ||
+      !Number.isFinite(ubicacionSol.longitud) ||
+      ubicacionSol.latitud < -90 ||
+      ubicacionSol.latitud > 90 ||
+      ubicacionSol.longitud < -180 ||
+      ubicacionSol.longitud > 180
+    ) {
+      return resumen;
+    }
+
+    const radiosValidos = new Set([2, 5, 10, 25, 50, 100]);
+
+    // Consulta paginada exclusivamente de usuarios con avisos cercanos activos
+    // (sin filtro por ciudad ni recorte arbitrario de 200 candidatos).
+    const [candidatos, bloqueosDelSol, bloqueosAlSol, ocultasSolicitud] =
+      await Promise.all([
+        this.listarTodo('usuarios', 'avisosCercanosActivos', true),
+        this.listarTodo('bloqueos', 'uid', solicitud.solicitanteUid),
+        this.listarTodo('bloqueos', 'destino', solicitud.solicitanteUid),
+        this.listarTodo('ocultas', 'solicitudId', solicitud.id),
+      ]);
+
+    const bloqueadosPorSolicitante = new Set(
+      bloqueosDelSol.map((b) => b.destino).filter(Boolean),
+    );
+    const bloquearonAlSolicitante = new Set(
+      bloqueosAlSol.map((b) => b.uid).filter(Boolean),
+    );
+    const ocultaronSolicitud = new Set(
+      ocultasSolicitud.map((o) => o.uid).filter(Boolean),
+    );
+
+    const elegibles = [];
+
+    for (const u of candidatos) {
+      const uidDestino = u.id ?? u.uid;
+      if (!uidDestino || uidDestino === solicitud.solicitanteUid) {
+        resumen.omitidas += 1;
+        continue;
+      }
+      if (u.eliminado === true) {
+        resumen.omitidas += 1;
+        continue;
+      }
+      if (!(esProveedorAprobado(u) || u.esAdmin === true)) {
+        resumen.omitidas += 1;
+        continue;
+      }
+      if (!estaDisponibleParaTrabajar(u)) {
+        resumen.omitidas += 1;
+        continue;
+      }
+      if (estaSuspendido(u, ahora)) {
+        resumen.omitidas += 1;
+        continue;
+      }
+      if (
+        bloqueadosPorSolicitante.has(uidDestino) ||
+        bloquearonAlSolicitante.has(uidDestino) ||
+        ocultaronSolicitud.has(uidDestino)
+      ) {
+        resumen.omitidas += 1;
+        continue;
+      }
+
+      const prefs = u.preferenciasNotificaciones;
+      if (!prefs || prefs.habilitadas !== true) {
+        resumen.omitidas += 1;
+        continue;
+      }
+      const radioKm = Number(prefs.radioKm);
+      if (!Number.isInteger(radioKm) || !radiosValidos.has(radioKm)) {
+        resumen.omitidas += 1;
+        continue;
+      }
+      const lat = prefs.latitud;
+      const lng = prefs.longitud;
+      if (
+        typeof lat !== 'number' ||
+        typeof lng !== 'number' ||
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lng) ||
+        lat < -90 ||
+        lat > 90 ||
+        lng < -180 ||
+        lng > 180 ||
+        (lat === 0 && lng === 0)
+      ) {
+        resumen.omitidas += 1;
+        continue;
+      }
+
+      // 8. Coincidencia de categoría profesional (independiente de filtros temporales).
+      if (
+        Array.isArray(u.categorias) &&
+        u.categorias.length > 0 &&
+        !u.categorias.includes(solicitud.categoria)
+      ) {
+        resumen.omitidas += 1;
+        continue;
+      }
+
+      // 9. Distancia geográfica exacta (Haversine sin redondear).
+      const distExactaKm = distanciaKm(
+        { latitud: lat, longitud: lng },
+        { latitud: ubicacionSol.latitud, longitud: ubicacionSol.longitud },
+      );
+      if (!Number.isFinite(distExactaKm) || distExactaKm > radioKm) {
+        resumen.omitidas += 1;
+        continue;
+      }
+
+      elegibles.push({ uid: uidDestino, distanciaKm: distExactaKm });
+    }
+
+    const montoUsd = ((Number(solicitud.montoCentavos) || 0) / 100)
+      .toFixed(2)
+      .replace('.', ',');
+    const ahoraIso = ahora.toISOString();
+
+    // 1. Registrar notificaciones internas de forma atómica e idempotente.
+    const creadasParaPush = [];
+    for (const { uid: uidDestino, distanciaKm: dist } of elegibles) {
+      const notifId = `notif_zona_${solicitud.id}_${uidDestino}`;
+      const ruta = `notificaciones/${notifId}`;
+      const distMostrar = dist.toFixed(1).replace('.', ',');
+      const mensaje = `${solicitud.titulo} · $${montoUsd} · A ${distMostrar} km`;
+
+      const creada = await this.almacen.atomic(async (transaccion) => {
+        const existente = await transaccion.get(ruta);
+        if (existente) return null;
+
+        const docNotif = {
+          id: notifId,
+          uid: uidDestino,
+          destinatarioUid: uidDestino,
+          solicitudId: solicitud.id,
+          servicioTitulo: solicitud.titulo ?? '',
+          categoria: solicitud.categoria ?? '',
+          distanciaKm: Number(dist.toFixed(1)),
+          tipo: 'nueva_solicitud_zona',
+          titulo: 'Nueva solicitud cerca de ti',
+          mensaje,
+          leida: false,
+          fechaLectura: null,
+          pushEstado: 'pendiente',
+          creada: ahoraIso,
+        };
+        transaccion.set(ruta, docNotif);
+        return docNotif;
+      });
+
+      if (!creada) {
+        resumen.omitidas += 1;
+        continue;
+      }
+
+      resumen.notificadas += 1;
+      creadasParaPush.push({ ruta, creada });
+    }
+
+    // 2. Entrega push acotada por lotes (concurrencia máxima 10) si hay enviador inyectado.
+    if (this.notificadorPush && creadasParaPush.length > 0) {
+      const tamanoLote = 10;
+      for (let i = 0; i < creadasParaPush.length; i += tamanoLote) {
+        const lote = creadasParaPush.slice(i, i + tamanoLote);
+        await Promise.allSettled(
+          lote.map(async ({ ruta, creada }) => {
+            try {
+              const enviado = await this.notificadorPush(creada);
+              if (enviado === true) {
+                await this.almacen.set(ruta, {
+                  ...creada,
+                  pushEstado: 'enviada',
+                });
+              }
+            } catch (errorPush) {
+              resumen.erroresPush += 1;
+              await this.almacen
+                .set(ruta, {
+                  ...creada,
+                  pushEstado: 'error',
+                  pushError: String(
+                    errorPush?.message ?? 'Error de entrega push',
+                  ),
+                })
+                .catch(() => {});
+            }
+          }),
+        );
+      }
+    }
+
+    return resumen;
   }
   /** Crea un aviso del equipo de Helpi en las notificaciones del usuario. */
   crearAvisoAdmin(uid, titulo, mensaje) {
@@ -2532,6 +3398,403 @@ class ServicioHelpi {
       );
     }
     return { correcto: true, estado };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Reclamos de servicios (etapa básica: creación, consulta y resolución)
+  // ---------------------------------------------------------------------------
+
+  async crearReclamo(uid, solicitudId, datos = {}) {
+    await this.perfil(uid);
+
+    exigir(
+      datos && typeof datos === 'object',
+      'Faltan los datos del reclamo.',
+      400,
+    );
+
+    const motivo =
+      typeof datos.motivo === 'string' ? datos.motivo.trim() : '';
+    exigir(
+      SET_MOTIVOS_RECLAMO_VALIDOS.has(motivo),
+      'Selecciona un motivo de reclamo válido.',
+      400,
+    );
+
+    const descripcion = texto(datos.descripcion, 'Descripción', 15, 1000);
+    const ahoraIso = this.reloj().toISOString();
+
+    return this.almacen.atomic(async (transaccion) => {
+      const solicitud = await transaccion.get(`solicitudes/${solicitudId}`);
+      exigir(solicitud, 'La solicitud no existe.', 404);
+
+      exigir(
+        typeof solicitud.prestadorUid === 'string' &&
+          solicitud.prestadorUid.trim().length > 0,
+        'Solo puedes reclamar un servicio con un prestador asignado.',
+        409,
+      );
+
+      exigir(
+        typeof solicitud.solicitanteUid === 'string' &&
+          solicitud.solicitanteUid.trim().length > 0,
+        'Este servicio no tiene una contraparte identificable.',
+        409,
+      );
+
+      exigir(
+        ESTADOS_SERVICIO_RECLAMABLES.has(solicitud.estado),
+        'Este servicio no se encuentra en un estado que permita reclamos.',
+        409,
+      );
+
+      const esSolicitante = solicitud.solicitanteUid === uid;
+      const esPrestador = solicitud.prestadorUid === uid;
+
+      exigir(
+        esSolicitante || esPrestador,
+        'Solo los participantes del servicio pueden presentar un reclamo.',
+        403,
+      );
+
+      const claveActivo = `reclamos_activos/${solicitudId}_${uid}`;
+      const activo = await transaccion.get(claveActivo);
+      exigir(
+        !activo,
+        'Ya tienes un reclamo abierto para este servicio.',
+        409,
+      );
+
+      const id = randomUUID();
+      const reclamo = {
+        id,
+        solicitudId,
+        autorUid: uid,
+        rolAutor: esSolicitante ? 'solicitante' : 'prestador',
+        solicitanteUid: solicitud.solicitanteUid,
+        prestadorUid: solicitud.prestadorUid,
+        motivo,
+        descripcion,
+        estado: 'abierto',
+        justificacionAdmin: null,
+        atendidoPor: null,
+        creadoEn: ahoraIso,
+        actualizadoEn: ahoraIso,
+        atendidoEn: null,
+      };
+
+      transaccion.set(`reclamos/${id}`, reclamo);
+      transaccion.set(claveActivo, {
+        reclamoId: id,
+        solicitudId,
+        autorUid: uid,
+        creadoEn: ahoraIso,
+      });
+
+      return { datos: vistaReclamoAutor(reclamo) };
+    });
+  }
+
+  async listarMisReclamosDeServicio(uid, solicitudId) {
+    await this.perfil(uid);
+
+    const solicitud = await this.almacen.get(`solicitudes/${solicitudId}`);
+    exigir(solicitud, 'La solicitud no existe.', 404);
+
+    const esParticipante =
+      solicitud.solicitanteUid === uid || solicitud.prestadorUid === uid;
+    exigir(
+      esParticipante,
+      'No tienes autorización para consultar los reclamos de este servicio.',
+      403,
+    );
+
+    const todos = await this.listarTodo('reclamos', 'solicitudId', solicitudId);
+    const propios = todos
+      .filter((reclamo) => reclamo.autorUid === uid)
+      .sort((a, b) => {
+        const cmpFecha = String(b.creadoEn || '').localeCompare(
+          String(a.creadoEn || ''),
+        );
+        if (cmpFecha !== 0) return cmpFecha;
+        return String(b.id || '').localeCompare(String(a.id || ''));
+      })
+      .map(vistaReclamoAutor);
+
+    return { datos: propios };
+  }
+
+  async _enriquecerReclamosAdmin(lista) {
+    if (!lista.length) return [];
+
+    const solicitudIds = [...new Set(lista.map((r) => r.solicitudId).filter(Boolean))];
+    const userUids = [
+      ...new Set(
+        lista
+          .flatMap((r) => [r.solicitanteUid, r.prestadorUid, r.autorUid])
+          .filter(Boolean),
+      ),
+    ];
+
+    const [solicitudesArr, usuariosArr] = await Promise.all([
+      Promise.all(
+        solicitudIds.map(async (id) => [
+          id,
+          await this.almacen.get(`solicitudes/${id}`),
+        ]),
+      ),
+      Promise.all(
+        userUids.map(async (uid) => [
+          uid,
+          await this.almacen.get(`usuarios/${uid}`),
+        ]),
+      ),
+    ]);
+
+    const solicitudes = new Map(solicitudesArr);
+    const usuarios = new Map(usuariosArr);
+
+    return lista.map((reclamo) => {
+      const solicitud = solicitudes.get(reclamo.solicitudId) ?? null;
+      const solicitante = usuarios.get(reclamo.solicitanteUid) ?? null;
+      const prestador = usuarios.get(reclamo.prestadorUid) ?? null;
+      const autor = usuarios.get(reclamo.autorUid) ?? null;
+
+      return {
+        ...reclamo,
+        solicitanteNombre: solicitante?.nombre ?? null,
+        prestadorNombre: prestador?.nombre ?? null,
+        autorNombre: autor?.nombre ?? null,
+        servicioTitulo: solicitud?.titulo ?? null,
+        servicioEstado: solicitud?.estado ?? null,
+        comisionEstado: solicitud?.comisionEstado ?? null,
+        comisionRetenidaCentavos: solicitud?.comisionRetenidaCentavos ?? 0,
+        servicio: solicitud
+          ? {
+              id: solicitud.id ?? reclamo.solicitudId,
+              titulo: solicitud.titulo ?? null,
+              categoria: solicitud.categoria ?? null,
+              estado: solicitud.estado ?? null,
+              montoCentavos: solicitud.montoCentavos ?? null,
+              fechaServicio: solicitud.fechaServicio ?? null,
+              finalizacionSolicitada: solicitud.finalizacionSolicitada === true,
+              comisionEstado: solicitud.comisionEstado ?? null,
+              comisionRetenidaCentavos: solicitud.comisionRetenidaCentavos ?? 0,
+            }
+          : null,
+      };
+    });
+  }
+
+  async obtenerReclamo(uid, reclamoId, opciones = {}) {
+    const esAdmin = opciones.esAdmin === true;
+    if (!esAdmin) {
+      await this.perfil(uid);
+    }
+
+    const reclamo = await this.almacen.get(`reclamos/${reclamoId}`);
+    exigir(reclamo, 'El reclamo no existe.', 404);
+
+    exigir(
+      esAdmin || reclamo.autorUid === uid,
+      'No tienes autorización para consultar este reclamo.',
+      403,
+    );
+
+    if (esAdmin) {
+      const [enriquecido] = await this._enriquecerReclamosAdmin([reclamo]);
+      return { datos: enriquecido };
+    }
+
+    return { datos: vistaReclamoAutor(reclamo) };
+  }
+
+  async listarReclamosAdmin(filtros = {}) {
+    const estado =
+      filtros.estado == null || String(filtros.estado).trim() === ''
+        ? 'abierto'
+        : String(filtros.estado).trim();
+
+    exigir(
+      ESTADOS_RECLAMO.has(estado),
+      'El estado del filtro de reclamos no es válido.',
+      400,
+    );
+
+    const limite =
+      filtros.limite == null || String(filtros.limite).trim() === ''
+        ? 20
+        : Number(filtros.limite);
+
+    exigir(
+      Number.isInteger(limite) && limite >= 1 && limite <= 50,
+      'El límite de paginación no es válido.',
+      400,
+    );
+
+    let cursorNormalizado = null;
+    let cursorFecha = null;
+    let cursorId = null;
+
+    if (filtros.cursor != null && String(filtros.cursor).trim() !== '') {
+      const partes = String(filtros.cursor).split('|');
+      exigir(
+        partes.length === 2 && partes[0] && partes[1],
+        'El cursor de paginación no es válido.',
+        400,
+      );
+      cursorFecha = partes[0];
+      cursorId = partes[1];
+      cursorNormalizado = `${cursorFecha}|${cursorId}`;
+    }
+
+    let pagina;
+    let siguienteCursor;
+
+    if (typeof this.almacen.listReclamosAdmin === 'function') {
+      const resultado = await this.almacen.listReclamosAdmin(
+        estado,
+        cursorNormalizado,
+        limite,
+      );
+      pagina = resultado.datos || [];
+      siguienteCursor = resultado.siguienteCursor ?? null;
+    } else {
+      const todos = (await this.listarTodo('reclamos', 'estado', estado)).sort(
+        (a, b) => {
+          const cmpFecha = String(b.creadoEn || '').localeCompare(
+            String(a.creadoEn || ''),
+          );
+          if (cmpFecha !== 0) return cmpFecha;
+          return String(b.id || '').localeCompare(String(a.id || ''));
+        },
+      );
+
+      let filtrados = todos;
+      if (cursorFecha && cursorId) {
+        filtrados = todos.filter(
+          (item) =>
+            String(item.creadoEn || '') < cursorFecha ||
+            (String(item.creadoEn || '') === cursorFecha &&
+              String(item.id || '') < cursorId),
+        );
+      }
+
+      pagina = filtrados.slice(0, limite);
+      const ultimo = pagina.at(-1);
+      siguienteCursor =
+        filtrados.length > limite && pagina.length === limite && ultimo
+          ? `${ultimo.creadoEn}|${ultimo.id}`
+          : null;
+    }
+
+    const datos = await this._enriquecerReclamosAdmin(pagina);
+    return { datos, siguienteCursor };
+  }
+
+  async atenderReclamoAdmin(admin, reclamoId, datos = {}) {
+    exigir(
+      datos && typeof datos === 'object',
+      'Faltan los datos para atender el reclamo.',
+      400,
+    );
+
+    const estado =
+      typeof datos.estado === 'string' ? datos.estado.trim() : '';
+    exigir(
+      ESTADOS_RECLAMO_CERRADO.has(estado),
+      'El estado del reclamo debe ser "resuelto" o "rechazado".',
+      400,
+    );
+
+    const justificacion = texto(
+      datos.justificacionAdmin ?? datos.justificacion,
+      'Justificación administrativa',
+      10,
+      1000,
+    );
+
+    const requiereOperativaExplicita =
+      datos.requiereResolucionOperativa === true ||
+      datos.cerrarServicio === true ||
+      datos.liberarComision === true ||
+      datos.modificarComision === true ||
+      (datos.accionComision != null &&
+        String(datos.accionComision).trim() !== '' &&
+        String(datos.accionComision).trim() !== 'ninguna');
+
+    exigir(
+      !requiereOperativaExplicita,
+      'Este reclamo requiere cerrar un servicio o modificar una comisión; debe permanecer abierto hasta la siguiente etapa.',
+      409,
+    );
+
+    const ahoraIso = this.reloj().toISOString();
+
+    const actualizado = await this.almacen.atomic(async (transaccion) => {
+      const actual = await transaccion.get(`reclamos/${reclamoId}`);
+      exigir(actual, 'El reclamo no existe.', 404);
+      exigir(
+        actual.estado === 'abierto',
+        'Este reclamo ya fue atendido.',
+        409,
+      );
+
+      const solicitud = await transaccion.get(
+        `solicitudes/${actual.solicitudId}`,
+      );
+
+      if (
+        estado === 'resuelto' &&
+        solicitud &&
+        solicitud.estado === 'En Proceso' &&
+        solicitud.finalizacionSolicitada === true
+      ) {
+        throw new ErrorHelpi(
+          409,
+          'El servicio continúa bloqueado pendiente de resolución operativa; el reclamo debe permanecer abierto.',
+        );
+      }
+
+      const nuevo = {
+        ...actual,
+        estado,
+        justificacionAdmin: justificacion,
+        atendidoPor: admin.uid,
+        atendidoEn: ahoraIso,
+        actualizadoEn: ahoraIso,
+      };
+
+      transaccion.set(`reclamos/${reclamoId}`, nuevo);
+      transaccion.delete(
+        `reclamos_activos/${actual.solicitudId}_${actual.autorUid}`,
+      );
+
+      await this.registrarAccionAdmin(
+        admin,
+        estado === 'resuelto' ? 'reclamo_resuelto' : 'reclamo_rechazado',
+        'reclamo',
+        reclamoId,
+        {
+          reclamoId,
+          solicitudId: actual.solicitudId,
+          decision: estado,
+          justificacionAdmin: justificacion,
+          motivo: actual.motivo,
+          autorUid: actual.autorUid,
+          rolAutor: actual.rolAutor,
+        },
+        {
+          transaccion,
+          id: `accion_reclamo_${reclamoId}`,
+          creada: ahoraIso,
+        },
+      );
+
+      return nuevo;
+    });
+
+    return { correcto: true, datos: actualizado };
   }
 
   /**
@@ -3938,6 +5201,12 @@ module.exports = {
   estaSuspendido,
   esProveedorAprobado,
   puedeSerPrestador,
+  estaDisponibleParaTrabajar,
+  ORDENES_SOLICITUD_VALIDOS,
+  MOTIVOS_RECLAMO_VALIDOS,
+  ESTADOS_RECLAMO,
+  ESTADOS_RECLAMO_CERRADO,
+  ESTADOS_SERVICIO_RECLAMABLES,
   cedulaEcuatorianaValida,
   ErrorHelpi,
   exigir,

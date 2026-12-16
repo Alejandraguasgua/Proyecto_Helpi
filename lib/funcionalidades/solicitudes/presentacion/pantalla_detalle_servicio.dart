@@ -6,12 +6,22 @@ import '../../../nucleo/servicios/rutas_mapa.dart';
 import '../../../nucleo/tema/colores_app.dart';
 import '../../inicio/presentacion/pantalla_perfil_prestador.dart';
 import '../datos/repositorio_solicitudes.dart';
+import 'componentes/panel_calificacion_mutua.dart';
 import 'pantalla_solicitud.dart';
 
 class PantallaDetalleServicio extends StatefulWidget {
-  const PantallaDetalleServicio({super.key, required this.id});
+  const PantallaDetalleServicio({
+    super.key,
+    required this.id,
+    this.repositorio,
+    this.uidActualPrueba,
+    this.abrirCalificacionSiPendiente = false,
+  });
 
   final String id;
+  final RepositorioSolicitudes? repositorio;
+  final String? uidActualPrueba;
+  final bool abrirCalificacionSiPendiente;
 
   @override
   State<PantallaDetalleServicio> createState() =>
@@ -19,7 +29,7 @@ class PantallaDetalleServicio extends StatefulWidget {
 }
 
 class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
-  final _repositorio = RepositorioSolicitudes();
+  late final RepositorioSolicitudes _repositorio;
 
   Map<String, dynamic>? _servicio;
   Map<String, dynamic>? _perfilSolicitante;
@@ -29,11 +39,23 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
   bool _cargando = true;
   bool _procesando = false;
   bool _huboCambios = false;
+  bool _panelCalificacionAbierto = false;
+  bool _invitacionAutomaticaMostrada = false;
 
   @override
   void initState() {
     super.initState();
+    _repositorio = widget.repositorio ?? RepositorioSolicitudes();
     _cargar();
+  }
+
+  String? get _uidActual {
+    if (widget.uidActualPrueba != null) return widget.uidActualPrueba;
+    try {
+      return FirebaseAuth.instance.currentUser?.uid;
+    } catch (_) {
+      return null;
+    }
   }
 
   String _mensaje(Object error) {
@@ -65,18 +87,31 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
       final prestadorUid = servicio['prestadorUid']?.toString();
 
       if (solicitanteUid != null && solicitanteUid.isNotEmpty) {
-        _repositorio.obtenerPerfilPublico(solicitanteUid).then((perfil) {
-          if (mounted && perfil != null) {
-            setState(() => _perfilSolicitante = perfil);
-          }
-        });
+        _repositorio
+            .obtenerPerfilPublico(solicitanteUid, rol: 'solicitante')
+            .then((perfil) {
+              if (mounted && perfil != null) {
+                setState(() => _perfilSolicitante = perfil);
+              }
+            });
       }
 
       if (prestadorUid != null && prestadorUid.isNotEmpty) {
-        _repositorio.obtenerPerfilPublico(prestadorUid).then((perfil) {
-          if (mounted && perfil != null) {
-            setState(() => _perfilPrestador = perfil);
-          }
+        _repositorio
+            .obtenerPerfilPublico(prestadorUid, rol: 'prestador')
+            .then((perfil) {
+              if (mounted && perfil != null) {
+                setState(() => _perfilPrestador = perfil);
+              }
+            });
+      }
+
+      if (widget.abrirCalificacionSiPendiente &&
+          !_invitacionAutomaticaMostrada &&
+          _puedeCalificarServicio(servicio)) {
+        _invitacionAutomaticaMostrada = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _abrirDialogoCalificar();
         });
       }
     } catch (error) {
@@ -136,148 +171,73 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
     }
   }
 
+  bool _puedeCalificarServicio(Map<String, dynamic> servicio) {
+    if (servicio['estado'] != 'Completada') return false;
+    final uid = _uidActual;
+    if (uid == null || uid.isEmpty) return false;
+    final esSolicitante = servicio['solicitanteUid'] == uid;
+    final esPrestador = servicio['prestadorUid'] == uid;
+    if (esSolicitante) {
+      final prestador = servicio['prestadorUid']?.toString().trim() ?? '';
+      return prestador.isNotEmpty &&
+          prestador != uid &&
+          servicio['calificadaPorSolicitante'] != true;
+    }
+    if (esPrestador) {
+      final solicitante = servicio['solicitanteUid']?.toString().trim() ?? '';
+      return solicitante.isNotEmpty &&
+          solicitante != uid &&
+          servicio['calificadaPorPrestador'] != true;
+    }
+    return false;
+  }
+
   Future<void> _abrirDialogoCalificar() async {
-    if (_procesando || _cargando || _servicio == null) return;
+    if (_procesando ||
+        _cargando ||
+        _servicio == null ||
+        _panelCalificacionAbierto) {
+      return;
+    }
 
-    int estrellasSeleccionadas = 5;
-    final controladorComentario = TextEditingController();
-    final formulario = GlobalKey<FormState>();
+    final servicio = _servicio!;
+    if (!_puedeCalificarServicio(servicio)) return;
 
-    final resultado = await showDialog<Map<String, dynamic>>(
-      context: context,
-      builder: (dialogo) {
-        return StatefulBuilder(
-          builder: (contextoDialogo, actualizarDialogo) {
-            return AlertDialog(
-              title: const Text('Calificar al prestador'),
-              content: SingleChildScrollView(
-                child: Form(
-                  key: formulario,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Text(
-                        '¿Cómo fue tu experiencia con ${_perfilPrestador?['nombre'] ?? 'el prestador'}?',
-                        style: const TextStyle(
-                          fontSize: 13,
-                          color: ColoresApp.grisOscuro,
-                        ),
-                      ),
-                      const SizedBox(height: 14),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: List.generate(5, (indice) {
-                          final valor = indice + 1;
-                          final activa = valor <= estrellasSeleccionadas;
-                          return IconButton(
-                            onPressed: () {
-                              actualizarDialogo(() {
-                                estrellasSeleccionadas = valor;
-                              });
-                            },
-                            iconSize: 34,
-                            icon: Icon(
-                              activa
-                                  ? Icons.star_rounded
-                                  : Icons.star_border_rounded,
-                              color: activa
-                                  ? const Color(0xFFF59E0B)
-                                  : const Color(0xFFCBD5E1),
-                            ),
-                            tooltip: '$valor estrellas',
-                          );
-                        }),
-                      ),
-                      Text(
-                        '$estrellasSeleccionadas de 5 estrellas',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: ColoresApp.azulMarino,
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                      TextFormField(
-                        controller: controladorComentario,
-                        maxLines: 3,
-                        maxLength: 500,
-                        textCapitalization: TextCapitalization.sentences,
-                        decoration: const InputDecoration(
-                          labelText: 'Comentario (opcional)',
-                          hintText: 'Comparte cómo resultó el servicio…',
-                        ),
-                        validator: (valor) {
-                          final texto = valor?.trim() ?? '';
-                          if (texto.length > 500) {
-                            return 'El comentario no puede superar 500 caracteres.';
-                          }
-                          return null;
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(dialogo),
-                  child: const Text('Cancelar'),
-                ),
-                FilledButton.icon(
-                  onPressed: () {
-                    if (formulario.currentState!.validate()) {
-                      Navigator.pop(dialogo, <String, dynamic>{
-                        'estrellas': estrellasSeleccionadas,
-                        'comentario': controladorComentario.text.trim(),
-                      });
-                    }
-                  },
-                  icon: const Icon(Icons.send_rounded, size: 18),
-                  label: const Text('Enviar calificación'),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
+    final uid = _uidActual;
+    final esSolicitante = uid != null && servicio['solicitanteUid'] == uid;
+    final perfilContraparte = esSolicitante
+        ? _perfilPrestador
+        : _perfilSolicitante;
+    final nombreContraparte =
+        (perfilContraparte?['nombre'] ??
+                (esSolicitante ? 'Prestador' : 'Solicitante'))
+            .toString();
 
-    controladorComentario.dispose();
+    _panelCalificacionAbierto = true;
+    Map<String, dynamic>? resultado;
+    try {
+      resultado = await mostrarPanelCalificacionMutua(
+        context: context,
+        calificandoAPrestador: esSolicitante,
+        nombreContraparte: nombreContraparte,
+        tituloServicio: (servicio['titulo'] ?? '').toString(),
+        fotoBase64: perfilContraparte?['fotoBase64'],
+        fotoUrl: perfilContraparte?['fotoUrl'],
+        alEnviar: (estrellas, comentario) => _repositorio.calificar(
+          widget.id,
+          estrellas: estrellas,
+          comentario: comentario,
+        ),
+      );
+    } finally {
+      _panelCalificacionAbierto = false;
+    }
 
     if (!mounted || resultado == null) return;
 
-    setState(() {
-      _procesando = true;
-    });
-
-    try {
-      await _repositorio.calificar(
-        widget.id,
-        estrellas: resultado['estrellas'] as int,
-        comentario: resultado['comentario'] as String,
-      );
-
-      if (!mounted) return;
-
-      _huboCambios = true;
-      aviso(
-        context,
-        '¡Gracias! Tu calificación fue registrada y el perfil del prestador se actualizó.',
-      );
-      await _cargar();
-    } catch (error) {
-      if (!mounted) return;
-      aviso(context, _mensaje(error));
-      await _cargar();
-    } finally {
-      if (mounted) {
-        setState(() {
-          _procesando = false;
-        });
-      }
-    }
+    _huboCambios = true;
+    aviso(context, '¡Gracias por compartir tu experiencia!');
+    await _cargar();
   }
 
   Future<bool> _confirmarAccion(String titulo, String mensaje) async {
@@ -454,6 +414,8 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
       _procesando = true;
     });
 
+    var ofrecerCalificacion = false;
+
     try {
       await _repositorio.accion(widget.id, accion, datos: datos);
 
@@ -471,6 +433,7 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
           break;
         case 'confirmar':
           mensajeExito = '¡Servicio completado con éxito!';
+          ofrecerCalificacion = true;
           break;
         case 'cancelar':
           mensajeExito = 'El servicio ha sido cancelado.';
@@ -494,6 +457,15 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
           _procesando = false;
         });
       }
+    }
+
+    if (ofrecerCalificacion &&
+        mounted &&
+        !_invitacionAutomaticaMostrada &&
+        _servicio != null &&
+        _puedeCalificarServicio(_servicio!)) {
+      _invitacionAutomaticaMostrada = true;
+      await _abrirDialogoCalificar();
     }
   }
 
@@ -666,7 +638,7 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
                       color: ColoresApp.grisOscuro,
                     ),
                   ),
-                ] else if (uid != null && rol == 'Prestador') ...[
+                ] else if (uid != null && uid.isNotEmpty) ...[
                   const SizedBox(height: 2),
                   const Text(
                     'Sin calificaciones todavía · Ver perfil',
@@ -681,12 +653,21 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
           ),
           if (uid != null && uid.isNotEmpty)
             IconButton(
+              key: Key(
+                rol == 'Solicitante'
+                    ? 'boton_ver_perfil_solicitante'
+                    : 'boton_ver_perfil_prestador',
+              ),
               onPressed: () {
                 Navigator.of(context).push(
                   MaterialPageRoute<void>(
                     builder: (_) => PantallaPerfilPrestador(
                       uidPrestador: uid,
+                      rol: rol == 'Solicitante'
+                          ? RolPerfilPublico.solicitante
+                          : RolPerfilPublico.prestador,
                       perfilInicial: perfil,
+                      repositorio: _repositorio,
                     ),
                   ),
                 );
@@ -951,7 +932,7 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
   }
 
   Widget _contenido(Map<String, dynamic> servicio) {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final uid = _uidActual;
     final esSolicitante = uid != null && servicio['solicitanteUid'] == uid;
     final esPrestador = uid != null && servicio['prestadorUid'] == uid;
     final esParticipante = esSolicitante || esPrestador;
@@ -1448,72 +1429,94 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
                 ],
               ),
             ),
-            if (servicio['calificadaPorSolicitante'] == true &&
-                servicio['calificacionSolicitante'] is Map) ...[
-              const SizedBox(height: 14),
+            if (esParticipante)
               Builder(
                 builder: (_) {
-                  final cal = Map<String, dynamic>.from(
-                    servicio['calificacionSolicitante'] as Map,
-                  );
-                  final estrellas = (cal['estrellas'] as num?)?.toInt() ?? 5;
-                  final comentario = (cal['comentario'] ?? '')
-                      .toString()
-                      .trim();
+                  final yaCalifico = esSolicitante
+                      ? servicio['calificadaPorSolicitante'] == true
+                      : servicio['calificadaPorPrestador'] == true;
+                  final calRaw = esSolicitante
+                      ? servicio['calificacionSolicitante']
+                      : servicio['calificacionPrestador'];
+                  final puedeCalificar = _puedeCalificarServicio(servicio);
 
-                  return Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: ColoresApp.grisClaro,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: const Color(0xFFE2E8F0)),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+                  if (yaCalifico && calRaw is Map) {
+                    final cal = Map<String, dynamic>.from(calRaw);
+                    final estrellas = (cal['estrellas'] as num?)?.toInt() ?? 5;
+                    final comentario = (cal['comentario'] ?? '')
+                        .toString()
+                        .trim();
+
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 14),
+                      child: Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: ColoresApp.grisClaro,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: const Color(0xFFE2E8F0)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Icon(
-                              Icons.star_rounded,
-                              color: Color(0xFFF59E0B),
-                              size: 20,
+                            Row(
+                              children: [
+                                const Icon(
+                                  Icons.star_rounded,
+                                  color: Color(0xFFF59E0B),
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    'Tu calificación ($estrellas/5 ★)',
+                                    style: const TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: ColoresApp.azulMarino,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                            const SizedBox(width: 6),
-                            Text(
-                              'Calificación enviada ($estrellas/5 ★)',
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700,
-                                color: ColoresApp.azulMarino,
+                            if (comentario.isNotEmpty) ...[
+                              const SizedBox(height: 6),
+                              Text(
+                                comentario,
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  color: ColoresApp.grisOscuro,
+                                ),
                               ),
-                            ),
+                            ],
                           ],
                         ),
-                        if (comentario.isNotEmpty) ...[
-                          const SizedBox(height: 6),
-                          Text(
-                            comentario,
-                            style: const TextStyle(
-                              fontSize: 13,
-                              color: ColoresApp.grisOscuro,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  );
+                      ),
+                    );
+                  }
+
+                  if (puedeCalificar) {
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 14),
+                      child: FilledButton.icon(
+                        key: const Key('boton_calificar_desde_detalle'),
+                        onPressed: bloqueado ? null : _abrirDialogoCalificar,
+                        icon: const Icon(
+                          Icons.star_rounded,
+                          color: Color(0xFFFDE68A),
+                        ),
+                        label: Text(
+                          esSolicitante
+                              ? 'Calificar al prestador'
+                              : 'Calificar al solicitante',
+                        ),
+                      ),
+                    );
+                  }
+
+                  return const SizedBox.shrink();
                 },
               ),
-            ] else if (esSolicitante &&
-                servicio['prestadorUid'] != null &&
-                servicio['calificadaPorSolicitante'] != true) ...[
-              const SizedBox(height: 14),
-              FilledButton.icon(
-                onPressed: bloqueado ? null : _abrirDialogoCalificar,
-                icon: const Icon(Icons.star_outline_rounded),
-                label: const Text('Calificar al prestador'),
-              ),
-            ],
           ],
 
           if (puedeCancelar) ...[

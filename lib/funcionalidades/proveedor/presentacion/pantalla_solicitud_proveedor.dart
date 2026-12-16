@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -249,15 +247,21 @@ class _EstadoPantallaSolicitudProveedor
     if (_cargando) {
       contenido = const Center(child: CircularProgressIndicator());
     } else if (_errorCarga != null) {
+      final detalle = _errorCarga
+          .toString()
+          .replaceFirst('Exception: ', '')
+          .trim();
       contenido = Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Text(
-                'No pudimos consultar tu solicitud.\n'
-                'Revisa tu conexión con el servidor.',
+              Text(
+                detalle.isNotEmpty
+                    ? detalle
+                    : 'No pudimos consultar tu solicitud.\n'
+                          'Revisa tu conexión con el servidor.',
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 12),

@@ -36,7 +36,9 @@ class _EstadoPantallaLogo extends State<PantallaLogo> {
 
       final Widget destino = usuario == null
           ? const PantallaBienvenida()
-          : await destinoTrasSesion(usuario: usuario);
+          : await destinoTrasSesion(
+              usuario: usuario,
+            ).timeout(const Duration(seconds: 20));
 
       if (!mounted) return;
 

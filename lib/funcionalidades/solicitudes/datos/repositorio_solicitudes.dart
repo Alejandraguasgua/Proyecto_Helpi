@@ -57,21 +57,59 @@ class RepositorioSolicitudes {
     return Map<String, dynamic>.from(respuesta);
   }
 
-  Future<Map<String, dynamic>?> obtenerPerfilPublico(String uid) async {
+  Future<Map<String, dynamic>?> obtenerPerfilPublico(
+    String uid, {
+    String? rol,
+  }) async {
     try {
-      final respuesta = await _api.enviar(
-        'GET',
-        '/perfiles/${Uri.encodeComponent(uid)}',
-      );
-
-      final datos = respuesta['datos'];
-      if (datos is Map) {
-        return Map<String, dynamic>.from(datos);
-      }
-      return null;
+      return await consultarPerfilPublico(uid, rol: rol);
     } catch (_) {
       return null;
     }
+  }
+
+  /// Consulta el perfil público propagando errores (p. ej. 403/404 por bloqueo,
+  /// suspensión o usuario eliminado).
+  Future<Map<String, dynamic>> consultarPerfilPublico(
+    String uid, {
+    String? rol,
+  }) async {
+    final respuesta = await _api.enviar(
+      'GET',
+      '/perfiles/${Uri.encodeComponent(uid)}',
+      consulta: rol != null && rol.isNotEmpty ? {'rol': rol} : null,
+    );
+
+    final datos = respuesta['datos'];
+    if (datos is Map) {
+      return Map<String, dynamic>.from(datos);
+    }
+    throw Exception('No se pudo interpretar el perfil público.');
+  }
+
+  Future<void> bloquearUsuario(String destinoUid) async {
+    await _api.enviar(
+      'POST',
+      '/bloqueos/${Uri.encodeComponent(destinoUid)}',
+    );
+  }
+
+  Future<void> desbloquearUsuario(String destinoUid) async {
+    await _api.enviar(
+      'DELETE',
+      '/bloqueos/${Uri.encodeComponent(destinoUid)}',
+    );
+  }
+
+  Future<void> reportarUsuario({
+    required String destinoUid,
+    required String motivo,
+  }) async {
+    await _api.enviar(
+      'POST',
+      '/reportes',
+      datos: {'destinoUid': destinoUid, 'motivo': motivo.trim()},
+    );
   }
 
   Future<Map<String, dynamic>> guardar(
@@ -128,18 +166,20 @@ class RepositorioSolicitudes {
   }
 
   Future<PaginaCalificaciones> listarCalificacionesPerfil(
-    String uidPrestador, {
+    String uidUsuario, {
+    String? rol,
     String? cursor,
     int limite = 10,
   }) async {
     final consulta = <String, String>{
       'limite': '$limite',
+      if (rol != null && rol.isNotEmpty) 'rol': rol,
       if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
     };
 
     final respuesta = await _api.enviar(
       'GET',
-      '/perfiles/${Uri.encodeComponent(uidPrestador)}/calificaciones',
+      '/perfiles/${Uri.encodeComponent(uidUsuario)}/calificaciones',
       consulta: consulta,
     );
 

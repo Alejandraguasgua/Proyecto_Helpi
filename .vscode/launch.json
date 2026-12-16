@@ -1,14 +1,43 @@
 {
-    // Use IntelliSense to learn about possible attributes.
-    // Hover to view descriptions of existing attributes.
-    // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "flutter",
-            "cwd": "Fluter\\flutter_windows_3.47.95-stable\\flutter",
+            "name": "Helpi Chrome (Servidor Local)",
             "request": "launch",
-            "type": "dart"
+            "type": "dart",
+            "deviceId": "chrome",
+            "toolArgs": [
+                "--web-port=5000",
+                "--dart-define=HELPI_ENTORNO=local",
+                "--dart-define=HELPI_FCM_VAPID_KEY=BOUPceC_P74p2l7cSzaUibeo6bkD8wrph_0W94TKaRYEjo44htL34fgN0awRGY36SKamHYNyyWP97YH3b7B8q9Q"
+            ]
+        },
+        {
+            "name": "Helpi Chrome (Render Producción)",
+            "request": "launch",
+            "type": "dart",
+            "deviceId": "chrome",
+            "toolArgs": [
+                "--web-port=5000",
+                "--dart-define=HELPI_ENTORNO=produccion",
+                "--dart-define=HELPI_FCM_VAPID_KEY=BOUPceC_P74p2l7cSzaUibeo6bkD8wrph_0W94TKaRYEjo44htL34fgN0awRGY36SKamHYNyyWP97YH3b7B8q9Q"
+            ]
+        },
+        {
+            "name": "Helpi Móvil / Emulador (Servidor Local)",
+            "request": "launch",
+            "type": "dart",
+            "toolArgs": [
+                "--dart-define=HELPI_ENTORNO=local"
+            ]
+        },
+        {
+            "name": "Helpi Móvil / Emulador (Render Producción)",
+            "request": "launch",
+            "type": "dart",
+            "toolArgs": [
+                "--dart-define=HELPI_ENTORNO=produccion"
+            ]
         }
     ]
 }

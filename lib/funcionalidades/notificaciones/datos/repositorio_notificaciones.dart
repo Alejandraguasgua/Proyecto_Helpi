@@ -39,17 +39,24 @@ class RepositorioNotificaciones {
   }
 
   /// Cantidad de notificaciones sin leer (número de la campanita).
-  Future<int> contarSinLeer() async {
-    final respuesta = await _api.enviar('GET', '/notificaciones/sin-leer');
+  Future<int> contarSinLeer({bool silenciosa = false}) async {
+    final respuesta = await _api.enviar(
+      'GET',
+      '/notificaciones/sin-leer',
+      silenciosa: silenciosa,
+    );
     final total = respuesta['total'];
     return total is num ? total.toInt() : 0;
   }
 
   /// Alertas del administrador que el usuario aún no ha visto.
-  Future<List<Map<String, dynamic>>> avisosPendientes() async {
+  Future<List<Map<String, dynamic>>> avisosPendientes({
+    bool silenciosa = false,
+  }) async {
     final respuesta = await _api.enviar(
       'GET',
       '/notificaciones/avisos-pendientes',
+      silenciosa: silenciosa,
     );
 
     final elementos = respuesta['datos'];
@@ -72,5 +79,45 @@ class RepositorioNotificaciones {
       return Map<String, dynamic>.from(datos);
     }
     return null;
+  }
+
+  Future<Map<String, dynamic>?> obtenerPreferenciasCercanas({
+    bool silenciosa = true,
+  }) async {
+    final respuesta = await _api.enviar(
+      'GET',
+      '/notificaciones/preferencias',
+      silenciosa: silenciosa,
+    );
+    final datos = respuesta['datos'];
+    if (datos is Map) {
+      return Map<String, dynamic>.from(datos);
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>> actualizarPreferenciasCercanas({
+    required bool habilitadas,
+    double? latitud,
+    double? longitud,
+    int? radioKm,
+  }) async {
+    final carga = <String, dynamic>{
+      'habilitadas': habilitadas,
+      'radioKm': ?radioKm,
+      if (habilitadas && latitud != null) 'latitud': latitud,
+      if (habilitadas && longitud != null) 'longitud': longitud,
+    };
+
+    final respuesta = await _api.enviar(
+      'PATCH',
+      '/notificaciones/preferencias',
+      datos: carga,
+    );
+    final datos = respuesta['datos'];
+    if (datos is Map) {
+      return Map<String, dynamic>.from(datos);
+    }
+    return carga;
   }
 }

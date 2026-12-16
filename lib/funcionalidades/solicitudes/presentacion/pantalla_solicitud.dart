@@ -1,14 +1,23 @@
+import 'dart:async';
 import 'dart:math';
 
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 
 import '../../../nucleo/componentes/componentes_helpi.dart';
+import '../../../nucleo/servicios/catalogo_categorias.dart';
+import '../../../nucleo/servicios/cliente_api.dart';
 import '../../../nucleo/tema/colores_app.dart';
 import '../../inicio/presentacion/pantalla_elegir_ubicacion.dart';
+import '../datos/repositorio_borrador_solicitud.dart';
 import '../datos/repositorio_solicitudes.dart';
-import '../../../nucleo/servicios/catalogo_categorias.dart';
+import '../modelos/borrador_solicitud.dart';
+import 'componentes/dialogo_recuperar_borrador.dart';
 
 enum ModoFormularioSolicitud { crear, editar, duplicar }
+
+enum _EstadoGuardadoBorrador { oculto, guardando, guardado, error, sinConexion }
 
 class PantallaSolicitud extends StatefulWidget {
   const PantallaSolicitud({
@@ -16,19 +25,33 @@ class PantallaSolicitud extends StatefulWidget {
     this.modo = ModoFormularioSolicitud.crear,
     this.solicitudInicial,
     this.categoriaInicial,
+    this.repositorio,
+    this.repositorioBorrador,
+    this.obtenerUidActual,
+    this.debounceGuardado = const Duration(milliseconds: 700),
+    this.reloj,
+    this.selectorUbicacionPrueba,
   });
 
   final ModoFormularioSolicitud modo;
   final Map<String, dynamic>? solicitudInicial;
   final String? categoriaInicial;
+  final RepositorioSolicitudes? repositorio;
+  final RepositorioBorradorSolicitud? repositorioBorrador;
+  final String? Function()? obtenerUidActual;
+  final Duration debounceGuardado;
+  final DateTime Function()? reloj;
+  final Future<Map<String, String>?> Function()? selectorUbicacionPrueba;
 
   @override
   State<PantallaSolicitud> createState() => _EstadoPantallaSolicitud();
 }
 
-class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
+class _EstadoPantallaSolicitud extends State<PantallaSolicitud>
+    with WidgetsBindingObserver {
   final _formulario = GlobalKey<FormState>();
-  final _repositorio = RepositorioSolicitudes();
+  late final RepositorioSolicitudes _repositorio;
+  late final RepositorioBorradorSolicitud _repoBorrador;
 
   final _titulo = TextEditingController();
   final _descripcion = TextEditingController();
@@ -38,6 +61,8 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
   static List<String> get _categorias => CatalogoCategorias.lista;
 
   String _categoria = CatalogoCategorias.lista.first;
+  bool _categoriaModificada = false;
+  bool _categoriaNoDisponible = false;
   String _ciudad = '';
   String _sector = '';
 
@@ -57,25 +82,81 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
   double? _longitudInicial;
   DateTime? _fechaInicial;
 
-  late final String _claveIdempotencia;
+  late String _claveIdempotencia;
   bool _fechaOriginalVencida = false;
+  bool _coordenadasInvalidasRecuperadas = false;
   bool _guardando = false;
 
+  // Gestión de borrador local (exclusiva del modo creación)
+  Timer? _temporizadorBorrador;
+  String? _uidPropietario;
+  int _secuenciaEscritura = 0;
+  bool _restaurandoBorrador = false;
+  bool _borradorBloqueadoPorAccion = false;
+  bool _borradorExistenteSinRestaurar = false;
+  bool _hayBorradorPersistido = false;
+  String? _ultimaFirmaGuardada;
+  _EstadoGuardadoBorrador _estadoBorrador = _EstadoGuardadoBorrador.oculto;
+
+  bool get _esCreacion => widget.modo == ModoFormularioSolicitud.crear;
   bool get _esEdicion => widget.modo == ModoFormularioSolicitud.editar;
   bool get _esDuplicacion => widget.modo == ModoFormularioSolicitud.duplicar;
+
+  DateTime _ahora() => widget.reloj?.call() ?? DateTime.now();
+
+  String? _resolverUidActual() {
+    if (widget.obtenerUidActual != null) {
+      final uid = widget.obtenerUidActual!()?.trim();
+      return (uid != null && uid.isNotEmpty) ? uid : null;
+    }
+    try {
+      if (Firebase.apps.isEmpty) return null;
+      final uid = FirebaseAuth.instance.currentUser?.uid.trim();
+      return (uid != null && uid.isNotEmpty) ? uid : null;
+    } catch (_) {
+      return null;
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _repositorio = widget.repositorio ?? RepositorioSolicitudes();
+    _repoBorrador = widget.repositorioBorrador ?? RepositorioBorradorSolicitud();
     _claveIdempotencia = _generarClaveIdempotencia();
+    _uidPropietario = _resolverUidActual();
     _precargarDatos();
+
+    if (_esCreacion) {
+      _titulo.addListener(_alCambiarCampoTexto);
+      _descripcion.addListener(_alCambiarCampoTexto);
+      _horario.addListener(_alCambiarCampoTexto);
+      _monto.addListener(_alCambiarCampoTexto);
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _inicializarBorradorSiCorresponde();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_esCreacion) return;
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached ||
+        state == AppLifecycleState.hidden) {
+      _guardarBorradorAhora(motivoInmediato: true);
+    }
   }
 
   String _generarClaveIdempotencia() {
     final random = Random();
     final bytes = List<int>.generate(12, (_) => random.nextInt(36));
     final sufijo = bytes.map((v) => v.toRadixString(36)).join();
-    return 'op_${DateTime.now().millisecondsSinceEpoch}_$sufijo';
+    return 'op_${_ahora().millisecondsSinceEpoch}_$sufijo';
   }
 
   void _precargarDatos() {
@@ -124,7 +205,7 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
     )?.toLocal();
 
     if (fechaParseada != null) {
-      if (_esDuplicacion && !fechaParseada.isAfter(DateTime.now())) {
+      if (_esDuplicacion && !fechaParseada.isAfter(_ahora())) {
         // En duplicación no se reutiliza automáticamente una fecha vencida
         _fechaServicio = null;
         _fechaOriginalVencida = true;
@@ -145,9 +226,333 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
     _fechaInicial = _fechaServicio;
   }
 
+  Future<void> _inicializarBorradorSiCorresponde() async {
+    final uid = _uidPropietario;
+    if (uid == null || uid.isEmpty) return;
+
+    // En edición nunca se interfiere con el borrador de creación.
+    if (_esEdicion) return;
+
+    // En duplicación, si ya existe un borrador de creación, se informa y confirma
+    // sin sobrescribirlo silenciosamente.
+    if (_esDuplicacion) {
+      final existente = await _repoBorrador.obtenerBorrador(uid);
+      if (!mounted || existente == null) return;
+      final continuar = await mostrarDialogoConflictoDuplicacionBorrador(
+        context,
+        existente,
+      );
+      if (!continuar && mounted) {
+        Navigator.of(context).pop(false);
+      }
+      return;
+    }
+
+    // En creación: consultar borrador local (sin bloquear por red).
+    final lectura = await _repoBorrador.leerBorradorConEstado(uid);
+    if (!mounted) return;
+
+    if (lectura.estado == EstadoLecturaBorrador.danado) {
+      final eliminar = await mostrarDialogoBorradorDanado(context);
+      if (eliminar) {
+        await _repoBorrador.eliminarBorrador(uid);
+      }
+      return;
+    }
+
+    final borrador = lectura.borrador;
+    if (lectura.estado != EstadoLecturaBorrador.valido || borrador == null) {
+      return;
+    }
+
+    final accion = await mostrarPanelRecuperarBorrador(
+      context: context,
+      borrador: borrador,
+      ahora: _ahora(),
+    );
+    if (!mounted) return;
+
+    if (accion == AccionRecuperarBorrador.continuar) {
+      _aplicarBorradorRecuperado(borrador);
+    } else if (accion == AccionRecuperarBorrador.descartar) {
+      final confirmar = await mostrarDialogoConfirmarDescarteBorrador(context);
+      if (!mounted) return;
+      if (confirmar) {
+        await _descartarBorradorConfirmado();
+      } else {
+        setState(() {
+          _borradorExistenteSinRestaurar = true;
+          _hayBorradorPersistido = true;
+        });
+      }
+    } else {
+      // Cerró sin elegir: conservar borrador sin sobrescribirlo con un formulario vacío.
+      setState(() {
+        _borradorExistenteSinRestaurar = true;
+        _hayBorradorPersistido = true;
+      });
+    }
+  }
+
+  void _aplicarBorradorRecuperado(BorradorSolicitud borrador) {
+    _restaurandoBorrador = true;
+    try {
+      _titulo.text = borrador.titulo;
+      _descripcion.text = borrador.descripcion;
+      _horario.text = borrador.horario;
+      _monto.text = borrador.montoTexto;
+
+      var fechaVencida = false;
+      final fechaRec = borrador.fechaServicioLocal;
+      if (fechaRec != null) {
+        if (!fechaRec.isAfter(_ahora())) {
+          _fechaServicio = null;
+          fechaVencida = true;
+        } else {
+          _fechaServicio = fechaRec;
+        }
+      } else {
+        _fechaServicio = null;
+      }
+
+      var categoriaInvalida = false;
+      final catRec = borrador.categoria.trim();
+      if (catRec.isNotEmpty) {
+        if (_categorias.contains(catRec)) {
+          _categoria = catRec;
+          _categoriaModificada = borrador.categoriaModificada;
+        } else {
+          _categoria = _categorias.first;
+          _categoriaModificada = false;
+          categoriaInvalida = true;
+        }
+      }
+
+      _ciudad = borrador.ciudad;
+      _sector = borrador.sector;
+
+      var coordsInvalidas = false;
+      if (borrador.coordenadasValidas) {
+        _latitud = borrador.latitud;
+        _longitud = borrador.longitud;
+      } else {
+        _latitud = null;
+        _longitud = null;
+        coordsInvalidas = borrador.tieneCoordenadasIncompletasOInvalidas;
+      }
+
+      if (borrador.claveIdempotencia != null &&
+          borrador.claveIdempotencia!.trim().isNotEmpty) {
+        _claveIdempotencia = borrador.claveIdempotencia!.trim();
+      }
+
+      _borradorBloqueadoPorAccion = false;
+      _borradorExistenteSinRestaurar = false;
+      _hayBorradorPersistido = true;
+      _ultimaFirmaGuardada = _construirBorradorActual(borrador.uid).firmaContenido();
+
+      setState(() {
+        _fechaOriginalVencida = fechaVencida;
+        _categoriaNoDisponible = categoriaInvalida;
+        _coordenadasInvalidasRecuperadas = coordsInvalidas;
+        _estadoBorrador = _EstadoGuardadoBorrador.guardado;
+      });
+    } finally {
+      _restaurandoBorrador = false;
+    }
+  }
+
+  BorradorSolicitud _construirBorradorActual(String uid) {
+    final montoParsed = _intentarMontoCentavos();
+    return BorradorSolicitud(
+      uid: uid,
+      titulo: _titulo.text,
+      descripcion: _descripcion.text,
+      categoria: _categoria,
+      categoriaModificada: _categoriaModificada,
+      fechaServicioIso: _fechaServicio?.toUtc().toIso8601String(),
+      horario: _horario.text,
+      montoTexto: _monto.text,
+      montoCentavos: montoParsed,
+      ciudad: _ciudad,
+      sector: _sector,
+      latitud: _latitud,
+      longitud: _longitud,
+      claveIdempotencia: _claveIdempotencia,
+      ultimaModificacion: _ahora(),
+    );
+  }
+
+  int? _intentarMontoCentavos() {
+    final texto = _monto.text.trim().replaceAll(',', '.');
+    if (!RegExp(r'^\d+(\.\d{1,2})?$').hasMatch(texto)) return null;
+    final partes = texto.split('.');
+    final enteros = int.tryParse(partes[0]);
+    if (enteros == null) return null;
+    final decimales = partes.length == 2
+        ? (int.tryParse(partes[1].padRight(2, '0')) ?? 0)
+        : 0;
+    return enteros * 100 + decimales;
+  }
+
+  void _alCambiarCampoTexto() {
+    if (!_esCreacion || _restaurandoBorrador || _guardando) return;
+    _borradorBloqueadoPorAccion = false;
+    _borradorExistenteSinRestaurar = false;
+    _programarGuardadoBorrador();
+  }
+
+  void _programarGuardadoBorrador() {
+    if (!_esCreacion || _restaurandoBorrador || _borradorBloqueadoPorAccion) {
+      return;
+    }
+    final uid = _uidPropietario;
+    if (uid == null || uid.isEmpty) return;
+
+    final borrador = _construirBorradorActual(uid);
+    if (!borrador.tieneContenido) {
+      _temporizadorBorrador?.cancel();
+      return;
+    }
+
+    _temporizadorBorrador?.cancel();
+    _temporizadorBorrador = Timer(widget.debounceGuardado, () {
+      _guardarBorradorAhora();
+    });
+  }
+
+  Future<bool> _guardarBorradorAhora({
+    bool motivoInmediato = false,
+    bool esModoSinConexion = false,
+  }) async {
+    if (!_esCreacion || _restaurandoBorrador || _borradorBloqueadoPorAccion) {
+      return false;
+    }
+    _temporizadorBorrador?.cancel();
+
+    final uidPropietario = _uidPropietario;
+    final uidActual = _resolverUidActual();
+    if (uidPropietario == null ||
+        uidPropietario.isEmpty ||
+        uidActual != uidPropietario) {
+      // Evita escribir si no hay sesión o si cambió la cuenta activa.
+      return false;
+    }
+
+    final borrador = _construirBorradorActual(uidPropietario);
+    if (!borrador.tieneContenido) {
+      // Nunca guarda borradores completamente vacíos ni sobrescribe uno existente sin restaurar.
+      return false;
+    }
+    if (_borradorExistenteSinRestaurar && !motivoInmediato) {
+      return false;
+    }
+
+    final firma = borrador.firmaContenido();
+    if (!esModoSinConexion &&
+        firma == _ultimaFirmaGuardada &&
+        _estadoBorrador == _EstadoGuardadoBorrador.guardado) {
+      return true;
+    }
+
+    final secuencia = ++_secuenciaEscritura;
+    if (mounted) {
+      setState(() {
+        _estadoBorrador = _EstadoGuardadoBorrador.guardando;
+      });
+    }
+
+    try {
+      // Segunda verificación justo antes de escribir ante cambios de cuenta concurrentes.
+      if (_borradorBloqueadoPorAccion || _resolverUidActual() != uidPropietario) {
+        return false;
+      }
+
+      await _repoBorrador.guardarBorrador(borrador);
+
+      if (_borradorBloqueadoPorAccion ||
+          secuencia != _secuenciaEscritura ||
+          _resolverUidActual() != uidPropietario) {
+        return false;
+      }
+
+      _ultimaFirmaGuardada = firma;
+      _hayBorradorPersistido = true;
+      if (mounted) {
+        setState(() {
+          _estadoBorrador = esModoSinConexion
+              ? _EstadoGuardadoBorrador.sinConexion
+              : _EstadoGuardadoBorrador.guardado;
+        });
+      }
+      return true;
+    } catch (_) {
+      if (mounted && secuencia == _secuenciaEscritura) {
+        setState(() {
+          _estadoBorrador = _EstadoGuardadoBorrador.error;
+        });
+      }
+      return false;
+    }
+  }
+
+  Future<void> _descartarBorradorManual() async {
+    if (!_esCreacion || _guardando) return;
+    final confirmar = await mostrarDialogoConfirmarDescarteBorrador(context);
+    if (!confirmar || !mounted) return;
+    await _descartarBorradorConfirmado();
+  }
+
+  Future<void> _descartarBorradorConfirmado() async {
+    _temporizadorBorrador?.cancel();
+    _secuenciaEscritura++;
+    _borradorBloqueadoPorAccion = true;
+    _borradorExistenteSinRestaurar = false;
+
+    final uid = _uidPropietario;
+    if (uid != null && uid.isNotEmpty && _resolverUidActual() == uid) {
+      try {
+        await _repoBorrador.eliminarBorrador(uid);
+      } catch (_) {
+        // Si falla la eliminación local, igual limpiamos el estado en memoria.
+      }
+    }
+
+    _restaurandoBorrador = true;
+    try {
+      _titulo.clear();
+      _descripcion.clear();
+      _horario.clear();
+      _monto.clear();
+      _categoria =
+          (widget.categoriaInicial != null &&
+              _categorias.contains(widget.categoriaInicial))
+          ? widget.categoriaInicial!
+          : _categorias.first;
+      _categoriaModificada = false;
+      _categoriaNoDisponible = false;
+      _ciudad = '';
+      _sector = '';
+      _latitud = null;
+      _longitud = null;
+      _fechaServicio = null;
+      _fechaOriginalVencida = false;
+      _coordenadasInvalidasRecuperadas = false;
+      _claveIdempotencia = _generarClaveIdempotencia();
+      _ultimaFirmaGuardada = null;
+      _hayBorradorPersistido = false;
+      if (mounted) {
+        setState(() {
+          _estadoBorrador = _EstadoGuardadoBorrador.oculto;
+        });
+      }
+    } finally {
+      _restaurandoBorrador = false;
+    }
+  }
+
   bool get _hayCambiosSinGuardar {
     if (_esDuplicacion) {
-      // En duplicación existe un borrador abierto pendiente de publicar
       return true;
     }
 
@@ -165,6 +570,20 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
 
   Future<void> _intentarSalir() async {
     if (_guardando) return;
+
+    if (_esCreacion) {
+      final uid = _uidPropietario;
+      if (uid != null &&
+          uid.isNotEmpty &&
+          !_borradorBloqueadoPorAccion &&
+          _construirBorradorActual(uid).tieneContenido) {
+        await _guardarBorradorAhora(motivoInmediato: true);
+      }
+      if (mounted) {
+        Navigator.of(context).pop(false);
+      }
+      return;
+    }
 
     if (!_hayCambiosSinGuardar) {
       Navigator.of(context).pop(false);
@@ -209,7 +628,7 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
   }
 
   Future<void> _elegirFecha() async {
-    final ahora = DateTime.now();
+    final ahora = _ahora();
     final fechaBase = (_fechaServicio != null && _fechaServicio!.isAfter(ahora))
         ? _fechaServicio!
         : ahora.add(const Duration(hours: 2));
@@ -238,7 +657,7 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
       hora.minute,
     );
 
-    if (!seleccion.isAfter(DateTime.now())) {
+    if (!seleccion.isAfter(_ahora())) {
       aviso(context, 'Selecciona una fecha y hora futuras.');
       return;
     }
@@ -247,19 +666,27 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
       _fechaServicio = seleccion;
       _fechaOriginalVencida = false;
     });
+
+    if (_esCreacion) {
+      _borradorBloqueadoPorAccion = false;
+      _borradorExistenteSinRestaurar = false;
+      await _guardarBorradorAhora(motivoInmediato: true);
+    }
   }
 
   Future<void> _elegirUbicacion() async {
-    final resultado = await Navigator.of(context).push<Map<String, String>>(
-      MaterialPageRoute(
-        builder: (_) => PantallaElegirUbicacion(
-          ciudad: _ciudad.isEmpty ? 'Riobamba' : _ciudad,
-          sector: _sector,
-          latitud: _latitud,
-          longitud: _longitud,
-        ),
-      ),
-    );
+    final resultado = widget.selectorUbicacionPrueba != null
+        ? await widget.selectorUbicacionPrueba!()
+        : await Navigator.of(context).push<Map<String, String>>(
+            MaterialPageRoute(
+              builder: (_) => PantallaElegirUbicacion(
+                ciudad: _ciudad.isEmpty ? 'Riobamba' : _ciudad,
+                sector: _sector,
+                latitud: _latitud,
+                longitud: _longitud,
+              ),
+            ),
+          );
 
     if (resultado == null || !mounted) return;
 
@@ -268,7 +695,14 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
       _sector = resultado['sector']?.trim() ?? '';
       _latitud = double.tryParse(resultado['latitud'] ?? '');
       _longitud = double.tryParse(resultado['longitud'] ?? '');
+      _coordenadasInvalidasRecuperadas = false;
     });
+
+    if (_esCreacion) {
+      _borradorBloqueadoPorAccion = false;
+      _borradorExistenteSinRestaurar = false;
+      await _guardarBorradorAhora(motivoInmediato: true);
+    }
   }
 
   int _montoCentavos() {
@@ -297,6 +731,20 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
     }
 
     return null;
+  }
+
+  bool _esErrorDeConexion(Object error, String mensaje) {
+    if (error is ErrorApiHelpi) {
+      return error.esErrorConexion || error.esTiempoAgotado;
+    }
+    final texto = mensaje.toLowerCase();
+    return texto.contains('sin conexión') ||
+        texto.contains('no tienes conexión') ||
+        texto.contains('no se pudo conectar') ||
+        texto.contains('tiempo de espera') ||
+        texto.contains('socketexception') ||
+        texto.contains('clientexception') ||
+        texto.contains('timeout');
   }
 
   Future<void> _mostrarConflictoEdicion(String mensaje) async {
@@ -334,9 +782,14 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
 
     if (!_formulario.currentState!.validate()) return;
 
+    if (!_esEdicion && !_categorias.contains(_categoria)) {
+      aviso(context, 'Selecciona una categoría disponible para continuar.');
+      return;
+    }
+
     final fecha = _fechaServicio;
 
-    if (fecha == null || !fecha.isAfter(DateTime.now())) {
+    if (fecha == null || !fecha.isAfter(_ahora())) {
       aviso(context, 'Selecciona una fecha y hora futuras.');
       return;
     }
@@ -420,6 +873,26 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
           ...datos,
           'claveIdempotencia': _claveIdempotencia,
         });
+
+        // Publicación confirmada: cancelar escrituras pendientes y limpiar borrador.
+        _temporizadorBorrador?.cancel();
+        _secuenciaEscritura++;
+        _borradorBloqueadoPorAccion = true;
+        final uid = _uidPropietario;
+        if (uid != null && uid.isNotEmpty && _resolverUidActual() == uid) {
+          try {
+            await _repoBorrador.eliminarBorrador(uid);
+          } catch (_) {}
+        }
+        _restaurandoBorrador = true;
+        _titulo.clear();
+        _descripcion.clear();
+        _horario.clear();
+        _monto.clear();
+        _ultimaFirmaGuardada = null;
+        _hayBorradorPersistido = false;
+        _estadoBorrador = _EstadoGuardadoBorrador.oculto;
+        _restaurandoBorrador = false;
       }
 
       if (!mounted) return;
@@ -434,6 +907,26 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
               mensaje.contains('aceptada') ||
               mensaje.contains('Solo puedes editar'))) {
         await _mostrarConflictoEdicion(mensaje);
+      } else if (_esCreacion && _esErrorDeConexion(error, mensaje)) {
+        final guardadoLocal = await _guardarBorradorAhora(
+          motivoInmediato: true,
+          esModoSinConexion: true,
+        );
+        if (!mounted) return;
+        if (guardadoLocal) {
+          final esTimeout = error is ErrorApiHelpi && error.esTiempoAgotado;
+          aviso(
+            context,
+            esTimeout
+                ? 'No se recibió respuesta del servidor. Tu solicitud se conservó como borrador; verifica en Mis servicios o reintenta con conexión sin riesgo de duplicarla.'
+                : 'No tienes conexión a Internet. Tu solicitud se ha guardado como borrador. Podrás publicarla cuando recuperes la conexión.',
+          );
+        } else {
+          aviso(
+            context,
+            'No tienes conexión y no se pudo guardar el borrador en este dispositivo. Mantén esta pantalla abierta para no perder tus datos.',
+          );
+        }
       } else {
         aviso(context, mensaje);
       }
@@ -446,6 +939,129 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
     }
   }
 
+  Widget _indicadorBorrador() {
+    if (!_esCreacion) return const SizedBox.shrink();
+
+    final mostrarIndicador =
+        _estadoBorrador != _EstadoGuardadoBorrador.oculto ||
+        _hayBorradorPersistido;
+    if (!mostrarIndicador) return const SizedBox.shrink();
+
+    IconData icono;
+    String texto;
+    Color fondo;
+    Color colorIconoTexto;
+
+    switch (_estadoBorrador) {
+      case _EstadoGuardadoBorrador.guardando:
+        icono = Icons.sync;
+        texto = 'Guardando borrador...';
+        fondo = ColoresApp.verdeMenta;
+        colorIconoTexto = ColoresApp.turquesaOscuro;
+      case _EstadoGuardadoBorrador.guardado:
+        icono = Icons.check_circle_outline;
+        texto = 'Borrador guardado';
+        fondo = ColoresApp.verdeMenta;
+        colorIconoTexto = ColoresApp.turquesaOscuro;
+      case _EstadoGuardadoBorrador.error:
+        icono = Icons.error_outline;
+        texto = 'No se pudo guardar el borrador.';
+        fondo = const Color(0xFFFFEFEA);
+        colorIconoTexto = const Color(0xFFB43C24);
+      case _EstadoGuardadoBorrador.sinConexion:
+        icono = Icons.cloud_off_outlined;
+        texto = 'Sin conexión. Tus cambios se guardan en este dispositivo.';
+        fondo = ColoresApp.verdeMenta;
+        colorIconoTexto = ColoresApp.azulMarino;
+      case _EstadoGuardadoBorrador.oculto:
+        icono = Icons.description_outlined;
+        texto = 'Borrador disponible';
+        fondo = ColoresApp.verdeMenta;
+        colorIconoTexto = ColoresApp.turquesaOscuro;
+    }
+
+    final uid = _uidPropietario;
+    final puedeDescartar =
+        !_guardando &&
+        (_hayBorradorPersistido ||
+            (uid != null && _construirBorradorActual(uid).tieneContenido));
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: fondo,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Row(
+          children: [
+            Icon(icono, size: 17, color: colorIconoTexto),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                texto,
+                key: const Key('texto_indicador_borrador'),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                  color: colorIconoTexto,
+                ),
+              ),
+            ),
+            if (puedeDescartar)
+              TextButton(
+                key: const Key('boton_descartar_borrador_formulario'),
+                style: TextButton.styleFrom(
+                  foregroundColor: ColoresApp.grisOscuro,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  minimumSize: const Size(0, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: _descartarBorradorManual,
+                child: const Text(
+                  'Descartar',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _avisoValidacionRecuperada(String mensaje, {IconData icono = Icons.info_outline}) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: ColoresApp.naranjaPrecioFondo,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Row(
+          children: [
+            Icon(icono, color: ColoresApp.naranjaPrecio, size: 19),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                mensaje,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  color: ColoresApp.azulMarino,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _campo({
     required String etiqueta,
     required TextEditingController controlador,
@@ -454,10 +1070,12 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
     int lineas = 1,
     TextInputType? teclado,
     String? Function(String?)? validar,
+    Key? campoKey,
   }) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
       child: TextFormField(
+        key: campoKey,
         controller: controlador,
         enabled: !_guardando,
         maxLength: maximo,
@@ -479,6 +1097,25 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _temporizadorBorrador?.cancel();
+    if (_esCreacion && !_borradorBloqueadoPorAccion) {
+      final uid = _uidPropietario;
+      if (uid != null && uid.isNotEmpty && _resolverUidActual() == uid) {
+        final borrador = _construirBorradorActual(uid);
+        if (borrador.tieneContenido &&
+            !_borradorExistenteSinRestaurar &&
+            borrador.firmaContenido() != _ultimaFirmaGuardada) {
+          unawaited(
+            _repoBorrador.guardarBorrador(borrador).catchError((_) {}),
+          );
+        }
+      }
+    }
+    _titulo.removeListener(_alCambiarCampoTexto);
+    _descripcion.removeListener(_alCambiarCampoTexto);
+    _horario.removeListener(_alCambiarCampoTexto);
+    _monto.removeListener(_alCambiarCampoTexto);
     _titulo.dispose();
     _descripcion.dispose();
     _horario.dispose();
@@ -515,7 +1152,7 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
         ),
         body: FondoHelpi(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 600),
@@ -528,6 +1165,22 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
                         subtituloFormulario,
                         style: Theme.of(context).textTheme.headlineMedium,
                       ),
+                      _indicadorBorrador(),
+                      if (_esCreacion && _fechaOriginalVencida)
+                        _avisoValidacionRecuperada(
+                          'La fecha guardada ya pasó. Selecciona una nueva fecha para continuar.',
+                          icono: Icons.event_busy_outlined,
+                        ),
+                      if (_esCreacion && _categoriaNoDisponible)
+                        _avisoValidacionRecuperada(
+                          'La categoría guardada ya no está disponible. Selecciona una categoría vigente.',
+                          icono: Icons.category_outlined,
+                        ),
+                      if (_esCreacion && _coordenadasInvalidasRecuperadas)
+                        _avisoValidacionRecuperada(
+                          'Las coordenadas guardadas no son válidas. Vuelve a seleccionar la ubicación.',
+                          icono: Icons.location_off_outlined,
+                        ),
                       if (_esDuplicacion) ...[
                         const SizedBox(height: 12),
                         Container(
@@ -561,6 +1214,7 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
                       ],
                       const SizedBox(height: 24),
                       _campo(
+                        campoKey: const Key('campo_titulo_solicitud'),
                         etiqueta: 'Título',
                         controlador: _titulo,
                         minimo: 5,
@@ -569,6 +1223,7 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
                       DropdownButtonFormField<String>(
                         key: ValueKey(_categoria),
                         initialValue: _categoria,
+                        isExpanded: true,
                         decoration: const InputDecoration(
                           labelText: 'Categoría',
                         ),
@@ -587,34 +1242,55 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
 
                                 setState(() {
                                   _categoria = valor;
+                                  _categoriaModificada = true;
+                                  _categoriaNoDisponible = false;
                                 });
+
+                                if (_esCreacion) {
+                                  _borradorBloqueadoPorAccion = false;
+                                  _borradorExistenteSinRestaurar = false;
+                                  _guardarBorradorAhora(motivoInmediato: true);
+                                }
                               },
                       ),
                       const SizedBox(height: 20),
                       _campo(
+                        campoKey: const Key('campo_descripcion_solicitud'),
                         etiqueta: 'Describe la ayuda que necesitas',
                         controlador: _descripcion,
                         minimo: 15,
                         maximo: 1000,
                         lineas: 4,
                       ),
-                      OutlinedButton.icon(
+                      OutlinedButton(
+                        key: const Key('boton_fecha_solicitud'),
                         onPressed: _guardando ? null : _elegirFecha,
-                        icon: const Icon(Icons.calendar_month_outlined),
-                        label: Text(
-                          _fechaServicio == null
-                              ? 'Seleccionar fecha y hora futuras'
-                              : _mostrarFecha(_fechaServicio!),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(Icons.calendar_month_outlined, size: 20),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                _fechaServicio == null
+                                    ? 'Seleccionar fecha y hora futuras'
+                                    : _mostrarFecha(_fechaServicio!),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                       const SizedBox(height: 20),
                       _campo(
+                        campoKey: const Key('campo_horario_solicitud'),
                         etiqueta: 'Horario o duración acordada',
                         controlador: _horario,
                         minimo: 3,
                         maximo: 100,
                       ),
                       _campo(
+                        campoKey: const Key('campo_monto_solicitud'),
                         etiqueta: 'Monto ofrecido en USD',
                         controlador: _monto,
                         minimo: 1,
@@ -624,40 +1300,62 @@ class _EstadoPantallaSolicitud extends State<PantallaSolicitud> {
                         ),
                         validar: _validarMonto,
                       ),
-                      OutlinedButton.icon(
+                      OutlinedButton(
+                        key: const Key('boton_ubicacion_solicitud'),
                         onPressed: _guardando ? null : _elegirUbicacion,
-                        icon: const Icon(Icons.location_on_outlined),
-                        label: Text(
-                          _ciudad.isEmpty
-                              ? 'Seleccionar ubicación'
-                              : '$_ciudad · $_sector',
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(Icons.location_on_outlined, size: 20),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                _ciudad.isEmpty
+                                    ? 'Seleccionar ubicación'
+                                    : '$_ciudad · $_sector',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                       const SizedBox(height: 24),
-                      FilledButton.icon(
+                      FilledButton(
+                        key: const Key('boton_publicar_solicitud'),
                         onPressed: _guardando ? null : _guardar,
-                        icon: _guardando
-                            ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.white,
-                                ),
-                              )
-                            : Icon(
-                                _esEdicion
-                                    ? Icons.save_outlined
-                                    : Icons.publish_outlined,
-                              ),
-                        label: Padding(
+                        child: Padding(
                           padding: const EdgeInsets.symmetric(vertical: 12),
-                          child: Text(
-                            _guardando
-                                ? 'Procesando…'
-                                : (_esEdicion
-                                      ? 'Guardar cambios'
-                                      : 'Revisar y publicar solicitud'),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              if (_guardando)
+                                const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              else
+                                Icon(
+                                  _esEdicion
+                                      ? Icons.save_outlined
+                                      : Icons.publish_outlined,
+                                  size: 20,
+                                ),
+                              const SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  _guardando
+                                      ? 'Procesando…'
+                                      : (_esEdicion
+                                            ? 'Guardar cambios'
+                                            : 'Revisar y publicar solicitud'),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ),

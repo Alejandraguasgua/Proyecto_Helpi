@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:aplicacion_helpi/funcionalidades/inicio/presentacion/componentes/barra_superior_helpi.dart';
+import 'package:aplicacion_helpi/funcionalidades/inicio/presentacion/componentes/selector_categorias.dart';
 import 'package:aplicacion_helpi/funcionalidades/inicio/presentacion/pantalla_elegir_ubicacion.dart';
 import 'package:aplicacion_helpi/funcionalidades/inicio/presentacion/pantalla_inicio.dart';
 import 'package:aplicacion_helpi/nucleo/tema/tema_app.dart';
@@ -98,31 +100,26 @@ void main() {
       await tester.tap(find.text('Abrir selector'));
       await tester.pumpAndSettle();
 
-      expect(find.text('Cambiar ubicación'), findsOneWidget);
-      expect(find.widgetWithText(ChoiceChip, 'Riobamba'), findsOneWidget);
-      expect(find.widgetWithText(ChoiceChip, 'Quito'), findsOneWidget);
-      expect(find.widgetWithText(ChoiceChip, 'Cuenca'), findsOneWidget);
+      expect(find.text('Elegir ubicación'), findsOneWidget);
       expect(
         find.text('Mapa interactivo pendiente de token público'),
         findsOneWidget,
       );
-      expect(
-        find.text('Latitud: -1.66360 · Longitud: -78.65460'),
-        findsOneWidget,
-      );
 
-      final finderQuito = find.widgetWithText(ChoiceChip, 'Quito');
-      await tester.ensureVisible(finderQuito);
+      // Seleccionar Quito mediante el buscador flotante
+      await tester.enterText(
+        find.byKey(const Key('campo_busqueda_direccion')),
+        'Quito',
+      );
+      await tester.pumpAndSettle();
+
+      final finderQuito = find.text('Quito').last;
       await tester.tap(finderQuito);
       await tester.pumpAndSettle();
 
-      expect(
-        find.text('Latitud: -0.18070 · Longitud: -78.46780'),
-        findsOneWidget,
-      );
+      expect(find.text('Centro, Quito'), findsOneWidget);
 
-      final finderConfirmar = find.text('Usar esta ubicación');
-      await tester.ensureVisible(finderConfirmar);
+      final finderConfirmar = find.text('Confirmar ubicación');
       await tester.tap(finderConfirmar);
       await tester.pumpAndSettle();
 
@@ -157,6 +154,134 @@ void main() {
         find.text('Token de Mapbox no válido para cliente'),
         findsOneWidget,
       );
+    },
+  );
+
+  testWidgets(
+    'Seleccionar una categoría actualiza el botón principal y restaura Todas',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final perfilPrueba = <String, dynamic>{
+        'uid': 'uid_cat_1',
+        'nombre': 'Alejandra Pérez',
+        'ciudad': 'Riobamba',
+        'sector': '',
+        'rol': 'solicitante',
+      };
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TemaApp.claro,
+          home: PantallaInicio(perfil: perfilPrueba),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Crear solicitud'), findsOneWidget);
+
+      await tester.ensureVisible(find.text('Hogar'));
+      await tester.tap(find.text('Hogar'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Crear solicitud'), findsOneWidget);
+
+      await tester.ensureVisible(find.text('Todas'));
+      await tester.tap(find.text('Todas'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Crear solicitud'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'La pantalla de inicio y las categorías se adaptan sin desbordamientos en móvil, tablet y escritorio',
+    (WidgetTester tester) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final perfilPrueba = <String, dynamic>{
+        'uid': 'uid_resp_1',
+        'nombre': 'Alejandra Pérez',
+        'ciudad': 'Riobamba',
+        'sector': 'Centro',
+        'rol': 'solicitante',
+      };
+
+      for (final tamano in const [
+        Size(360, 780),
+        Size(768, 1024),
+        Size(1280, 800),
+      ]) {
+        tester.view.physicalSize = tamano;
+        tester.view.devicePixelRatio = 1.0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: TemaApp.claro,
+            home: PantallaInicio(perfil: perfilPrueba),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('¿En qué podemos ayudarte?'), findsOneWidget);
+        expect(find.text('¡Hola, Alejandra!'), findsOneWidget);
+        expect(find.text('Mudanzas'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+    },
+  );
+
+  testWidgets(
+    'BarraSuperiorHelpi muestra el rol Prestador con saldo sin desbordar en móvil estrecho',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      String categoriaSeleccionada = 'Todas';
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TemaApp.claro,
+          home: Scaffold(
+            body: Column(
+              children: [
+                BarraSuperiorHelpi(
+                  seccion: 0,
+                  rol: 'prestador',
+                  ciudad: 'Riobamba',
+                  sector: 'La Politécnica',
+                  nombre: 'Alejandra Pérez',
+                  notificacionesSinLeer: 3,
+                  saldoCentavos: 250,
+                  alAbrirSaldo: () {},
+                  alCambiarSeccion: (_) {},
+                  alCambiarRol: (_) {},
+                  alCambiarUbicacion: () {},
+                ),
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: SelectorCategorias(
+                    seleccionada: categoriaSeleccionada,
+                    alSeleccionar: (valor) => categoriaSeleccionada = valor,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('\$2,50'), findsOneWidget);
+      expect(find.text('Solicitante'), findsOneWidget);
+      expect(find.text('Prestador'), findsOneWidget);
+      expect(tester.takeException(), isNull);
     },
   );
 }

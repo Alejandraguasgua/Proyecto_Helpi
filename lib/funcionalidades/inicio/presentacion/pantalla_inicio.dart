@@ -4,20 +4,25 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../nucleo/componentes/componentes_helpi.dart';
+import '../../../nucleo/servicios/cliente_api.dart';
+import '../../../nucleo/servicios/servicio_notificaciones.dart';
 import '../../../nucleo/tema/colores_app.dart';
 import '../../registro/datos/repositorio_perfil.dart';
+import '../datos/preferencias_prestador.dart';
 
+import 'componentes/banner_bienvenida_helpi.dart';
 import 'componentes/barra_superior_helpi.dart';
 import 'componentes/selector_categorias.dart';
+import 'componentes/vista_mi_perfil.dart';
 import 'pantalla_editar_perfil.dart';
 import 'pantalla_elegir_ubicacion.dart';
 import 'pantalla_perfil_prestador.dart';
 import 'vista_prestador.dart';
 import '../../notificaciones/datos/repositorio_notificaciones.dart';
 import '../../notificaciones/presentacion/vista_notificaciones.dart';
+import '../../solicitudes/datos/repositorio_borrador_solicitud.dart';
 import '../../solicitudes/presentacion/pantalla_solicitud.dart';
 import '../../solicitudes/presentacion/vista_mis_servicios.dart';
 import '../../terminos/presentacion/pantalla_terminos.dart';
@@ -32,9 +37,7 @@ import '../../proveedor/presentacion/pantalla_solicitud_proveedor.dart';
 import '../../billetera/datos/repositorio_billetera.dart';
 import '../../billetera/presentacion/pantalla_billetera.dart';
 
-import '../../../nucleo/servicios/servicio_notificaciones.dart';
 import '../../../nucleo/servicios/catalogo_categorias.dart';
-import '../../../nucleo/servicios/cliente_api.dart';
 import '../../soporte/presentacion/dialogo_verificar_telefono.dart';
 import '../../soporte/presentacion/pantalla_ayuda.dart';
 
@@ -48,7 +51,7 @@ class PantallaInicio extends StatefulWidget {
 }
 
 class _EstadoPantallaInicio extends State<PantallaInicio> {
-  SharedPreferencesAsync get _preferencias => SharedPreferencesAsync();
+  final _preferencias = PreferenciasPrestador();
 
   late Map<String, dynamic> _perfil;
 
@@ -64,9 +67,12 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
 
   /// Solo quien tiene la claim `admin: true` ve la opción "Administrador".
   bool _esAdmin = false;
+  bool _adminVerificado = false;
+  Future<bool>? _verificacionAdminEnCurso;
 
   /// Las alertas del administrador se revisan una vez al abrir la app.
   bool _avisosRevisados = false;
+  bool _revisandoAvisos = false;
 
   /// Número de la campanita; se actualiza cada 30 segundos.
   int _notificacionesSinLeer = 0;
@@ -74,6 +80,7 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
   /// Saldo disponible que se muestra arriba en el rol de prestador.
   int? _saldoCentavos;
   Timer? _temporizadorNotificaciones;
+  StreamSubscription<EventoNotificacionPush>? _subPush;
 
   String _ciudad = 'Riobamba';
   String _sector = '';
@@ -96,6 +103,15 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
 
   String get _nombre {
     return (_perfil['nombre'] ?? '').toString().trim();
+  }
+
+  String get _uidActual {
+    final uidPerfil = (_perfil['uid'] ?? '').toString().trim();
+    if (uidPerfil.isNotEmpty) return uidPerfil;
+    if (Firebase.apps.isNotEmpty) {
+      return FirebaseAuth.instance.currentUser?.uid ?? '';
+    }
+    return '';
   }
 
   @override
@@ -126,6 +142,12 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
           CatalogoCategorias.cargar().then((cambiaron) {
             if (cambiaron && mounted) setState(() {});
           });
+          unawaited(
+            ServicioNotificaciones.alIniciarSesionEnInicio(
+              context,
+              uid: _uidActual,
+            ),
+          );
         }
       }
     });
@@ -134,6 +156,7 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
   @override
   void dispose() {
     _temporizadorNotificaciones?.cancel();
+    _subPush?.cancel();
     super.dispose();
   }
 
@@ -142,6 +165,12 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
 
     _actualizarNotificacionesSinLeer();
     _actualizarSaldo();
+    _subPush?.cancel();
+    _subPush = ServicioNotificaciones.eventosActualizacion.listen((_) {
+      if (mounted) {
+        _actualizarNotificacionesSinLeer();
+      }
+    });
     _temporizadorNotificaciones = Timer.periodic(
       const Duration(seconds: 30),
       (_) {
@@ -156,7 +185,7 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
     if (Firebase.apps.isEmpty || !_esPrestador) return;
 
     try {
-      final billetera = await RepositorioBilletera().obtener();
+      final billetera = await RepositorioBilletera().obtener(silenciosa: true);
       final saldo = (billetera['disponibleCentavos'] as num?)?.toInt() ?? 0;
       if (mounted && saldo != _saldoCentavos) {
         setState(() => _saldoCentavos = saldo);
@@ -177,9 +206,14 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
     if (Firebase.apps.isEmpty) return;
 
     try {
-      final total = await RepositorioNotificaciones().contarSinLeer();
+      final total = await RepositorioNotificaciones().contarSinLeer(
+        silenciosa: true,
+      );
       if (mounted && total != _notificacionesSinLeer) {
         setState(() => _notificacionesSinLeer = total);
+      }
+      if (mounted && !_avisosRevisados) {
+        unawaited(_mostrarAvisosPendientes());
       }
     } catch (_) {
       // Sin conexión: se deja el número anterior.
@@ -189,17 +223,20 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
   /// Muestra en ventanas flotantes, una por una, las alertas que el
   /// administrador envió y que el usuario aún no ha visto.
   Future<void> _mostrarAvisosPendientes() async {
-    if (_avisosRevisados || Firebase.apps.isEmpty) return;
-    _avisosRevisados = true;
+    if (_avisosRevisados || _revisandoAvisos || Firebase.apps.isEmpty) return;
+    _revisandoAvisos = true;
 
     final repositorio = RepositorioNotificaciones();
     List<Map<String, dynamic>> avisos;
 
     try {
-      avisos = await repositorio.avisosPendientes();
+      avisos = await repositorio.avisosPendientes(silenciosa: true);
+      _avisosRevisados = true;
     } catch (_) {
-      // Sin conexión con el servidor: se mostrarán la próxima vez.
+      // Sin conexión con el servidor: se mostrarán cuando vuelva la conexión.
       return;
+    } finally {
+      _revisandoAvisos = false;
     }
 
     for (var i = 0; i < avisos.length; i++) {
@@ -272,13 +309,30 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
 
   /// Consulta si el usuario tiene permiso de administrador para mostrar
   /// (u ocultar) la opción "Administrador" en Mi perfil.
-  Future<void> _verificarAdmin() async {
-    if (Firebase.apps.isEmpty) return;
+  Future<bool> _verificarAdmin({bool forzar = false}) async {
+    if (Firebase.apps.isEmpty) return false;
+    if (_adminVerificado && !forzar) return _esAdmin;
 
-    final esAdmin = await RepositorioAdmin().esAdministrador();
+    final enCurso = _verificacionAdminEnCurso;
+    if (enCurso != null) return enCurso;
 
-    if (mounted && esAdmin != _esAdmin) {
-      setState(() => _esAdmin = esAdmin);
+    final futuro = RepositorioAdmin()
+        .esAdministrador()
+        .timeout(const Duration(seconds: 10))
+        .catchError((_) => false);
+    _verificacionAdminEnCurso = futuro;
+
+    try {
+      final esAdmin = await futuro;
+      _adminVerificado = true;
+      if (mounted && esAdmin != _esAdmin) {
+        setState(() => _esAdmin = esAdmin);
+      }
+      return esAdmin;
+    } finally {
+      if (identical(_verificacionAdminEnCurso, futuro)) {
+        _verificacionAdminEnCurso = null;
+      }
     }
   }
 
@@ -289,9 +343,7 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
 
   Future<void> _cargarPreferencias() async {
     try {
-      final ubicacionGuardada = await _preferencias.getString(
-        'helpi_ubicacion_exploracion_demo',
-      );
+      final ubicacion = await _preferencias.leerUbicacion(_uidActual);
 
       String? ciudad;
       String sector = '';
@@ -299,11 +351,7 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
       double? latitud;
       double? longitud;
 
-      if (ubicacionGuardada != null) {
-        final ubicacion = Map<String, dynamic>.from(
-          jsonDecode(ubicacionGuardada),
-        );
-
+      if (ubicacion != null) {
         ciudad = ubicacion['ciudad']?.toString();
         sector = (ubicacion['sector'] ?? '').toString();
 
@@ -344,18 +392,47 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
   Future<void> _cambiarRol(String rol) async {
     if (_guardandoRol || rol == _perfil['rol']) return;
 
-    // Para ser prestador primero hay que ser proveedor verificado.
-    if (rol == 'prestador' && !_proveedorAprobado) {
-      await _abrirSolicitudProveedor();
-      return;
-    }
-
     setState(() => _guardandoRol = true);
+    var abrirSolicitud = false;
 
     try {
+      if (rol == 'prestador' && !_proveedorAprobado) {
+        final esAdmin = await _verificarAdmin();
+        if (!mounted) return;
+
+        if (!esAdmin && Firebase.apps.isNotEmpty) {
+          try {
+            final perfilFresco = await RepositorioPerfil().leer();
+            if (!mounted) return;
+            if (perfilFresco != null) {
+              setState(() {
+                _perfil = <String, dynamic>{
+                  ..._perfil,
+                  ...perfilFresco,
+                  if (perfilFresco['foto'] is! Uint8List && _foto != null)
+                    'foto': _foto,
+                };
+              });
+            }
+          } catch (_) {
+            // Si no se pudo releer el perfil remoto, continúa con el estado conocido.
+          }
+        }
+
+        if (!_proveedorAprobado) {
+          abrirSolicitud = true;
+          return;
+        }
+      }
+
       Map<String, dynamic> actualizado;
       try {
         actualizado = await RepositorioPerfil().actualizarCampos({'rol': rol});
+      } on ErrorApiHelpi catch (error) {
+        if (error.codigoEstado == 403 && rol == 'prestador') {
+          unawaited(_cargarPerfil());
+        }
+        rethrow;
       } catch (_) {
         // El cambio a prestador siempre lo valida el servidor.
         if (rol == 'prestador') rethrow;
@@ -381,6 +458,8 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
           context,
           rol == 'prestador' && mensaje.isNotEmpty
               ? mensaje
+              : error is ErrorApiHelpi && error.mensaje.isNotEmpty
+              ? error.mensaje
               : 'No pudimos guardar el cambio de rol.',
         );
       }
@@ -389,100 +468,10 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
         setState(() => _guardandoRol = false);
       }
     }
-  }
 
-  /// Tarjeta en Mi perfil con el estado de la solicitud para ser proveedor.
-  Widget _tarjetaProveedor() {
-    final motivo = (_perfil['motivoRechazoProveedor'] ?? '').toString().trim();
-
-    final IconData icono;
-    final Color color;
-    final String titulo;
-    final String texto;
-    final String? accion;
-
-    // Un administrador ya puede usar el rol Prestador sin verificarse.
-    final estado = _esAdmin && _estadoProveedor != 'aprobado'
-        ? 'admin'
-        : _estadoProveedor;
-
-    switch (estado) {
-      case 'admin':
-        icono = Icons.admin_panel_settings_outlined;
-        color = ColoresApp.verdeAzulado;
-        titulo = 'Acceso de administrador';
-        texto =
-            'Como administrador puedes usar el rol Prestador sin '
-            'verificar tu cédula.';
-        accion = null;
-      case 'aprobado':
-        icono = Icons.verified;
-        color = Colors.green.shade700;
-        titulo = 'Proveedor verificado';
-        texto = 'Tu identidad fue verificada. Ya puedes usar el rol Prestador.';
-        accion = null;
-      case 'pendiente':
-        icono = Icons.hourglass_top_rounded;
-        color = ColoresApp.verdeAzulado;
-        titulo = 'Solicitud de proveedor en revisión';
-        texto = 'Un administrador está revisando tus datos y tu cédula.';
-        accion = 'Ver solicitud';
-      case 'rechazado':
-        icono = Icons.error_outline;
-        color = ColoresApp.coral;
-        titulo = 'Solicitud de proveedor rechazada';
-        texto = motivo.isNotEmpty
-            ? 'Motivo: $motivo'
-            : 'Puedes corregir tus datos y enviarla de nuevo.';
-        accion = 'Enviar de nuevo';
-      case 'revocado':
-        icono = Icons.remove_moderator_outlined;
-        color = ColoresApp.coral;
-        titulo = 'Verificación de proveedor retirada';
-        texto = motivo.isNotEmpty
-            ? 'Motivo: $motivo'
-            : 'Puedes enviar una nueva solicitud.';
-        accion = 'Solicitar de nuevo';
-      default:
-        icono = Icons.handyman_outlined;
-        color = ColoresApp.verdeAzulado;
-        titulo = '¿Quieres ofrecer tus servicios?';
-        texto =
-            'Envía tu solicitud con tu cédula para convertirte en '
-            'proveedor verificado.';
-        accion = 'Quiero ser proveedor';
+    if (abrirSolicitud && mounted) {
+      await _abrirSolicitudProveedor();
     }
-
-    return TarjetaHelpi(
-      color: ColoresApp.verdeMenta,
-      child: Row(
-        children: [
-          Icon(icono, color: color, size: 30),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  titulo,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w700,
-                    color: ColoresApp.azulMarino,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(texto, style: const TextStyle(fontSize: 13)),
-              ],
-            ),
-          ),
-          if (accion != null)
-            TextButton(
-              onPressed: _abrirSolicitudProveedor,
-              child: Text(accion),
-            ),
-        ],
-      ),
-    );
   }
 
   Future<void> _editarPerfil() async {
@@ -575,7 +564,13 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
     });
 
     try {
+      final uidEliminado =
+          _perfil['uid']?.toString() ?? FirebaseAuth.instance.currentUser?.uid;
+      await ServicioNotificaciones.quitarToken();
       await RepositorioPerfil().eliminarCuenta();
+      if (uidEliminado != null && uidEliminado.isNotEmpty) {
+        await RepositorioBorradorSolicitud().eliminarBorrador(uidEliminado);
+      }
 
       if (!mounted) return;
 
@@ -623,21 +618,26 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
 
       if (ubicacion == null || !mounted) return;
 
-      await _preferencias.setString(
-        'helpi_ubicacion_exploracion_demo',
-        jsonEncode(ubicacion),
-      );
+      final nuevaCiudad = (ubicacion['ciudad'] ?? '').trim();
+      final nuevaLatitud = double.tryParse(ubicacion['latitud'] ?? '');
+      final nuevaLongitud = double.tryParse(ubicacion['longitud'] ?? '');
+
+      if (nuevaCiudad.isEmpty ||
+          nuevaLatitud == null ||
+          nuevaLongitud == null) {
+        aviso(context, 'Selecciona un punto y una ciudad.');
+        return;
+      }
+
+      await _preferencias.guardarUbicacion(_uidActual, ubicacion);
 
       if (!mounted) return;
 
       setState(() {
-        _ciudad = ubicacion['ciudad'] ?? _ciudad;
-        _sector = ubicacion['sector'] ?? '';
-
-        _latitud = double.tryParse(ubicacion['latitud'] ?? '');
-
-        _longitud = double.tryParse(ubicacion['longitud'] ?? '');
-
+        _ciudad = nuevaCiudad;
+        _sector = (ubicacion['sector'] ?? '').trim();
+        _latitud = nuevaLatitud;
+        _longitud = nuevaLongitud;
         _seccion = 0;
       });
     } catch (_) {
@@ -662,7 +662,7 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
         maxWidth: 512,
         maxHeight: 512,
         imageQuality: 75,
-        requestFullMetadata: false,
+        requestFullMetadata: true,
       );
 
       if (archivo == null) return;
@@ -727,142 +727,70 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
   }
 
   Widget _inicioSolicitante() {
-    final primerNombre = _nombre.isEmpty
-        ? ''
-        : _nombre.split(RegExp(r'\s+')).first;
+    return LayoutBuilder(
+      builder: (_, espacio) {
+        final ancho = espacio.maxWidth;
+        final compacto = ancho < 600;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          '¿En qué podemos ayudarte?',
-          textAlign: TextAlign.center,
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
-
-        const SizedBox(height: 16),
-
-        Center(
-          child: SelectorCategorias(
-            seleccionada: _categoria,
-            alSeleccionar: (categoria) {
-              setState(() => _categoria = categoria);
-            },
-          ),
-        ),
-
-        const SizedBox(height: 28),
-
-        const Text(
-          'TU COMUNIDAD, MÁS CERCA',
-          style: TextStyle(
-            fontSize: 11,
-            letterSpacing: 1.5,
-            fontWeight: FontWeight.w700,
-            color: ColoresApp.verdeAzulado,
-          ),
-        ),
-
-        const SizedBox(height: 10),
-
-        Text(
-          primerNombre.isEmpty ? '¡Hola!' : '¡Hola, $primerNombre!',
-          style: Theme.of(context).textTheme.headlineLarge,
-        ),
-
-        const SizedBox(height: 10),
-
-        Text('Encuentra ayuda cerca de ti en $_ciudad.'),
-
-        const SizedBox(height: 24),
-
-        _bannerSolicitante(),
-      ],
-    );
-  }
-
-  Widget _bannerSolicitante() {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(24),
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: Image.asset(
-              'assets/imagenes/fondo_prestador.jpeg',
-              fit: BoxFit.cover,
-              alignment: Alignment.center,
-              excludeFromSemantics: true,
-            ),
-          ),
-
-          const Positioned.fill(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.centerLeft,
-                  end: Alignment.centerRight,
-                  colors: [
-                    Color(0xF215324F),
-                    Color(0xCC15324F),
-                    Color(0x8015324F),
-                  ],
+        return Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 880),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                BannerBienvenidaHelpi(
+                  nombre: _nombre,
+                  subtitulo: '¿En qué podemos ayudarte?',
                 ),
-              ),
-            ),
-          ),
 
-          Padding(
-            padding: const EdgeInsets.all(26),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 650),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const Text(
-                      'ENCUENTRA AYUDA EN TU COMUNIDAD',
-                      style: TextStyle(
-                        fontSize: 11,
-                        letterSpacing: 1.3,
-                        fontWeight: FontWeight.bold,
-                        color: ColoresApp.verdeMenta,
-                      ),
+                SizedBox(height: compacto ? 18 : 22),
+
+                const Text(
+                  'Categorías de servicios',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: ColoresApp.azulMarino,
+                  ),
+                ),
+
+                const SizedBox(height: 12),
+
+                SelectorCategorias(
+                  seleccionada: _categoria,
+                  alSeleccionar: (categoria) {
+                    setState(() => _categoria = categoria);
+                  },
+                ),
+
+                SizedBox(height: compacto ? 18 : 24),
+
+                Align(
+                  alignment: ancho >= 640
+                      ? Alignment.centerLeft
+                      : Alignment.center,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minWidth: ancho >= 640 ? 260 : double.infinity,
+                      maxWidth: ancho >= 640 ? 340 : double.infinity,
                     ),
-
-                    const SizedBox(height: 18),
-
-                    const Text(
-                      'Eso que necesitas, alguien sabe hacerlo.',
-                      style: TextStyle(
-                        fontSize: 28,
-                        height: 1.2,
-                        fontWeight: FontWeight.w800,
-                        color: Colors.white,
-                      ),
-                    ),
-
-                    const SizedBox(height: 16),
-
-                    const Text(
-                      'Encuentra apoyo para las tareas cotidianas '
-                      'de tu hogar, estudios y tecnología.',
-                      style: TextStyle(
-                        fontSize: 15,
-                        height: 1.5,
-                        color: Colors.white,
-                      ),
-                    ),
-
-                    const SizedBox(height: 24),
-
-                    FilledButton.icon(
+                    child: FilledButton.icon(
+                      key: const Key('boton_crear_solicitud_inicio'),
                       style: FilledButton.styleFrom(
-                        backgroundColor: ColoresApp.verdeAzulado,
-                        foregroundColor: Colors.white,
+                        backgroundColor: ColoresApp.turquesaPrincipal,
+                        foregroundColor: ColoresApp.blanco,
+                        minimumSize: const Size(double.infinity, 50),
                         padding: const EdgeInsets.symmetric(
                           horizontal: 20,
-                          vertical: 18,
+                          vertical: 14,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        textStyle: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
                       onPressed: () async {
@@ -886,21 +814,16 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
                           );
                         }
                       },
-                      icon: const Icon(Icons.add),
-                      label: Text(
-                        _categoria == 'Todas'
-                            ? 'Solicitar ayuda'
-                            : 'Solicitar ayuda: $_categoria',
-                        textAlign: TextAlign.center,
-                      ),
+                      icon: const Icon(Icons.add_rounded, size: 20),
+                      label: const Text('Crear solicitud'),
                     ),
-                  ],
+                  ),
                 ),
-              ),
+              ],
             ),
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 
@@ -926,61 +849,6 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
     );
   }
 
-  /// Teléfono con su estado de verificación por SMS.
-  Widget _datoTelefono() {
-    final telefono = '${_perfil['telefono'] ?? ''}'.trim();
-    if (telefono.isEmpty) return const SizedBox.shrink();
-
-    final verificado =
-        _perfil['telefonoVerificado'] == true &&
-        _perfil['telefonoVerificadoNumero'] == telefono;
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 14),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Teléfono',
-                  style: TextStyle(
-                    color: ColoresApp.verdeAzulado,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Row(
-                  children: [
-                    Flexible(child: Text(telefono)),
-                    if (verificado) ...[
-                      const SizedBox(width: 6),
-                      const Tooltip(
-                        message: 'Teléfono verificado',
-                        child: Icon(
-                          Icons.verified,
-                          size: 18,
-                          color: ColoresApp.verdeAzulado,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ],
-            ),
-          ),
-          if (!verificado)
-            TextButton.icon(
-              onPressed: _verificarTelefono,
-              icon: const Icon(Icons.sms_outlined, size: 18),
-              label: const Text('Verificar'),
-            ),
-        ],
-      ),
-    );
-  }
-
   Future<void> _verificarTelefono() async {
     final verificado = await mostrarDialogoVerificarTelefono(context);
     if (!verificado || !mounted) return;
@@ -989,32 +857,6 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
       const SnackBar(content: Text('¡Listo! Tu teléfono quedó verificado.')),
     );
     await _cargarPerfil();
-  }
-
-  Widget _datoPerfil(String etiqueta, String valor) {
-    if (valor.trim().isEmpty) {
-      return const SizedBox.shrink();
-    }
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            etiqueta,
-            style: const TextStyle(
-              color: ColoresApp.verdeAzulado,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-
-          const SizedBox(height: 4),
-
-          Text(valor),
-        ],
-      ),
-    );
   }
 
   Future<void> _cerrarSesion() async {
@@ -1118,470 +960,75 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
   }
 
   Widget _perfilUsuario() {
-    final categorias = _perfil['categorias'];
-    final textoCategorias = categorias is List
-        ? categorias.join(', ')
-        : (categorias ?? '').toString();
+    final uidActual = _uidActual;
 
-    final promedioRaw = _perfil['promedio'];
-    final promedio = promedioRaw is num ? promedioRaw.toDouble() : null;
-    final totalCalificaciones =
-        (_perfil['totalCalificaciones'] as num?)?.toInt() ?? 0;
-    final uidActual =
-        (_perfil['uid'] ??
-                (Firebase.apps.isNotEmpty
-                    ? FirebaseAuth.instance.currentUser?.uid
-                    : null) ??
-                '')
-            .toString();
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                'Mi perfil',
-                style: Theme.of(context).textTheme.headlineLarge,
-              ),
-            ),
-            IconButton(
-              onPressed:
-                  (_cargandoPerfil || _cerrandoSesion || _eliminandoCuenta)
-                  ? null
-                  : () => _cargarPerfil(mostrarAvisoExito: true),
-              tooltip: 'Actualizar perfil',
-              icon: const Icon(Icons.refresh, color: ColoresApp.verdeAzulado),
-            ),
-            const SizedBox(width: 4),
-            FilledButton.tonalIcon(
-              style: FilledButton.styleFrom(
-                minimumSize: const Size(0, 42),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 10,
-                ),
-              ),
-              onPressed: (_cerrandoSesion || _eliminandoCuenta)
-                  ? null
-                  : _editarPerfil,
-              icon: const Icon(Icons.edit_outlined, size: 18),
-              label: const Text('Editar perfil'),
-            ),
-          ],
-        ),
-
-        if (_cargandoPerfil) ...[
-          const SizedBox(height: 12),
-          const LinearProgressIndicator(),
-        ],
-
-        if (_errorPerfil != null) ...[
-          const SizedBox(height: 16),
-          TarjetaHelpi(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  _errorPerfil!,
-                  style: const TextStyle(color: ColoresApp.coral),
-                ),
-                const SizedBox(height: 10),
-                TextButton.icon(
-                  onPressed: _cargandoPerfil ? null : () => _cargarPerfil(),
-                  icon: const Icon(Icons.refresh),
-                  label: const Text('Reintentar'),
-                ),
-              ],
+    return VistaMiPerfil(
+      perfil: _perfil,
+      nombre: _nombre,
+      uidActual: uidActual,
+      foto: _foto,
+      esPrestador: _esPrestador,
+      estadoProveedor: _estadoProveedor,
+      proveedorAprobado: _proveedorAprobado,
+      esAdmin: _esAdmin,
+      saldoCentavos: _saldoCentavos,
+      cargandoPerfil: _cargandoPerfil,
+      errorPerfil: _errorPerfil,
+      guardandoFoto: _guardandoFoto,
+      guardandoRol: _guardandoRol,
+      cerrandoSesion: _cerrandoSesion,
+      eliminandoCuenta: _eliminandoCuenta,
+      alActualizarPerfil: () => _cargarPerfil(mostrarAvisoExito: true),
+      alReintentarCarga: () => _cargarPerfil(),
+      alEditarPerfil: _editarPerfil,
+      alElegirFoto: _elegirFoto,
+      alQuitarFoto: _quitarFoto,
+      alVerResenas: () {
+        if (uidActual.isEmpty) return;
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => PantallaPerfilPrestador(
+              uidPrestador: uidActual,
+              rol: _esPrestador
+                  ? RolPerfilPublico.prestador
+                  : RolPerfilPublico.solicitante,
+              perfilInicial: _perfil,
             ),
           ),
-        ],
-
-        if (_cargandoPerfil && _perfil.isEmpty) ...[
-          const SizedBox(height: 48),
-          const Center(child: CircularProgressIndicator()),
-        ] else ...[
-          const SizedBox(height: 22),
-
-          TarjetaHelpi(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Center(
-                  child: CircleAvatar(
-                    radius: 46,
-                    backgroundColor: ColoresApp.verdeMenta,
-                    backgroundImage: _foto == null ? null : MemoryImage(_foto!),
-                    child: _foto == null
-                        ? const Icon(
-                            Icons.person_outline,
-                            size: 44,
-                            color: ColoresApp.verdeAzulado,
-                          )
-                        : null,
-                  ),
-                ),
-
-                const SizedBox(height: 14),
-
-                Text(
-                  _nombre.isEmpty ? 'Usuario de Helpi' : _nombre,
-                  textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
-
-                const SizedBox(height: 8),
-
-                TextButton.icon(
-                  onPressed: _guardandoFoto ? null : _elegirFoto,
-                  icon: const Icon(Icons.photo_library_outlined),
-                  label: Text(
-                    _guardandoFoto ? 'Procesando…' : 'Cambiar foto de perfil',
-                  ),
-                ),
-
-                if (_foto != null)
-                  TextButton(
-                    onPressed: _guardandoFoto ? null : _quitarFoto,
-                    child: const Text('Quitar foto'),
-                  ),
-
-                const SizedBox(height: 16),
-
-                // Resumen de calificaciones y acceso a reseñas
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 12,
-                  ),
-                  decoration: BoxDecoration(
-                    color: ColoresApp.verdeMenta,
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Row(
-                    children: [
-                      const Icon(
-                        Icons.star_rounded,
-                        color: Color(0xFFF59E0B),
-                        size: 24,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          promedio != null
-                              ? '${promedio.toStringAsFixed(1)} ★ · $totalCalificaciones ${totalCalificaciones == 1 ? 'calificación' : 'calificaciones'}'
-                              : 'Sin calificaciones todavía.',
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            color: ColoresApp.azulMarino,
-                          ),
-                        ),
-                      ),
-                      if (uidActual.isNotEmpty)
-                        TextButton(
-                          onPressed: () {
-                            Navigator.of(context).push(
-                              MaterialPageRoute<void>(
-                                builder: (_) => PantallaPerfilPrestador(
-                                  uidPrestador: uidActual,
-                                  perfilInicial: _perfil,
-                                ),
-                              ),
-                            );
-                          },
-                          child: const Text('Ver reseñas'),
-                        ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(height: 20),
-                const Divider(),
-                const SizedBox(height: 16),
-
-                const Text(
-                  'Rol activo',
-                  style: TextStyle(
-                    color: ColoresApp.verdeAzulado,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 8,
-                  children: [
-                    ChoiceChip(
-                      label: const Text('Solicitante'),
-                      selected: !_esPrestador,
-                      selectedColor: ColoresApp.verdeMenta,
-                      onSelected: _guardandoRol
-                          ? null
-                          : (_) => _cambiarRol('solicitante'),
-                    ),
-                    ChoiceChip(
-                      avatar: _proveedorAprobado
-                          ? null
-                          : const Icon(Icons.lock_outline, size: 16),
-                      label: const Text('Prestador'),
-                      selected: _esPrestador,
-                      selectedColor: ColoresApp.verdeMenta,
-                      onSelected: _guardandoRol
-                          ? null
-                          : (_) => _cambiarRol('prestador'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                _tarjetaProveedor(),
-                if (_proveedorAprobado) ...[
-                  const SizedBox(height: 10),
-                  TarjetaHelpi(
-                    child: ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(
-                        Icons.account_balance_wallet_outlined,
-                        color: ColoresApp.verdeAzulado,
-                      ),
-                      title: const Text(
-                        'Mi saldo',
-                        style: TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                      subtitle: const Text(
-                        'Recarga saldo para aceptar solicitudes y revisa tus movimientos.',
-                        style: TextStyle(fontSize: 12),
-                      ),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: _abrirSaldo,
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 16),
-
-                _datoTelefono(),
-
-                _datoPerfil(
-                  'Ciudad del perfil',
-                  (_perfil['ciudad'] ?? '').toString(),
-                ),
-
-                _datoPerfil(
-                  'Sector del perfil',
-                  (_perfil['sector'] ?? '').toString(),
-                ),
-
-                _datoPerfil('Categorías', textoCategorias),
-
-                _datoPerfil(
-                  'Habilidades',
-                  (_perfil['habilidades'] ?? '').toString(),
-                ),
-
-                _datoPerfil(
-                  'Sobre mí',
-                  (_perfil['presentacion'] ?? '').toString(),
-                ),
-
-                _datoPerfil(
-                  'Disponibilidad',
-                  (_perfil['disponibilidad'] ?? '').toString(),
-                ),
-
-                const SizedBox(height: 8),
-                const Divider(),
-                const SizedBox(height: 8),
-
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(
-                    Icons.description_outlined,
-                    color: ColoresApp.verdeAzulado,
-                  ),
-                  title: const Text(
-                    'Términos y condiciones',
-                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-                  ),
-                  subtitle: const Text(
-                    'Versión 1.0 · Consulta',
-                    style: TextStyle(fontSize: 12),
-                  ),
-                  trailing: const Icon(Icons.chevron_right, size: 20),
-                  onTap: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => const PantallaTerminos(
-                          modo: ModoTerminos.consulta,
-                          pestanaInicial: 0,
-                        ),
-                      ),
-                    );
-                  },
-                ),
-
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(
-                    Icons.privacy_tip_outlined,
-                    color: ColoresApp.verdeAzulado,
-                  ),
-                  title: const Text(
-                    'Política de privacidad',
-                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-                  ),
-                  subtitle: const Text(
-                    'Tratamiento de datos personales',
-                    style: TextStyle(fontSize: 12),
-                  ),
-                  trailing: const Icon(Icons.chevron_right, size: 20),
-                  onTap: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => const PantallaTerminos(
-                          modo: ModoTerminos.consulta,
-                          pestanaInicial: 1,
-                        ),
-                      ),
-                    );
-                  },
-                ),
-
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(
-                    Icons.support_agent_outlined,
-                    color: ColoresApp.verdeAzulado,
-                  ),
-                  title: const Text(
-                    'Ayuda y soporte',
-                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-                  ),
-                  subtitle: const Text(
-                    'Preguntas frecuentes y mensajes a soporte',
-                    style: TextStyle(fontSize: 12),
-                  ),
-                  trailing: const Icon(Icons.chevron_right, size: 20),
-                  onTap: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => const PantallaAyuda(),
-                      ),
-                    );
-                  },
-                ),
-
-                if (_esAdmin)
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: const Icon(
-                      Icons.admin_panel_settings_outlined,
-                      color: ColoresApp.verdeAzulado,
-                    ),
-                    title: const Text(
-                      'Administrador',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    subtitle: const Text(
-                      'Panel de administración de Helpi',
-                      style: TextStyle(fontSize: 12),
-                    ),
-                    trailing: const Icon(Icons.chevron_right, size: 20),
-                    onTap: _abrirAdministrador,
-                  ),
-
-                const SizedBox(height: 8),
-                const Divider(),
-                const SizedBox(height: 16),
-
-                OutlinedButton.icon(
-                  onPressed: (_cerrandoSesion || _eliminandoCuenta)
-                      ? null
-                      : _cerrarSesion,
-                  icon: const Icon(Icons.logout),
-                  label: Text(
-                    _cerrandoSesion ? 'Cerrando sesión…' : 'Cerrar sesión',
-                  ),
-                ),
-              ],
+        );
+      },
+      alVerificarTelefono: _verificarTelefono,
+      alCambiarRol: _cambiarRol,
+      alAbrirSolicitudProveedor: _abrirSolicitudProveedor,
+      alAbrirSaldo: _abrirSaldo,
+      alAbrirAdministrador: _abrirAdministrador,
+      alAbrirTerminos: () {
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => const PantallaTerminos(
+              modo: ModoTerminos.consulta,
+              pestanaInicial: 0,
             ),
           ),
-
-          const SizedBox(height: 20),
-
-          // Zona claramente identificada como acción irreversible
-          Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: const Color(0xFFFFF5F5),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: const Color(0xFFFCA5A5)),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Row(
-                  children: [
-                    Icon(
-                      Icons.warning_amber_rounded,
-                      color: ColoresApp.coral,
-                      size: 22,
-                    ),
-                    SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        'Zona de cuenta · Acción irreversible',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w800,
-                          color: ColoresApp.azulMarino,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                const Text(
-                  'Eliminar tu cuenta borrará de forma permanente tu acceso y los datos personales de tu perfil. No debes tener servicios activos pendientes.',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: ColoresApp.grisOscuro,
-                    height: 1.4,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: ColoresApp.coral,
-                    side: const BorderSide(color: ColoresApp.coral),
-                  ),
-                  onPressed: (_eliminandoCuenta || _cerrandoSesion)
-                      ? null
-                      : _eliminarCuenta,
-                  icon: _eliminandoCuenta
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: ColoresApp.coral,
-                          ),
-                        )
-                      : const Icon(Icons.delete_forever_outlined),
-                  label: Text(
-                    _eliminandoCuenta
-                        ? 'Eliminando cuenta…'
-                        : 'Eliminar cuenta',
-                  ),
-                ),
-              ],
+        );
+      },
+      alAbrirPrivacidad: () {
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => const PantallaTerminos(
+              modo: ModoTerminos.consulta,
+              pestanaInicial: 1,
             ),
           ),
-        ],
-      ],
+        );
+      },
+      alAbrirAyuda: () {
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(builder: (_) => const PantallaAyuda()),
+        );
+      },
+      alCerrarSesion: _cerrarSesion,
+      alEliminarCuenta: _eliminarCuenta,
     );
   }
 
@@ -1599,12 +1046,25 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
       default:
         if (_esPrestador) {
           return VistaPrestador(
-            key: ValueKey('$_ciudad:$_sector:$_latitud:$_longitud'),
+            key: ValueKey('prestador_$_uidActual'),
+            uid: _uidActual,
             nombre: _nombre,
             ciudad: _ciudad,
             sector: _sector,
             latitud: _latitud,
             longitud: _longitud,
+            disponibleParaTrabajar:
+                RepositorioPerfil.estaDisponibleParaTrabajar(_perfil),
+            alCambiarUbicacion: _cambiarUbicacion,
+            alCambiarDisponibilidad: (valor) {
+              if (!mounted) return;
+              setState(() {
+                _perfil = <String, dynamic>{
+                  ..._perfil,
+                  'disponibleParaTrabajar': valor,
+                };
+              });
+            },
           );
         }
 
@@ -1615,56 +1075,12 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: ColoresApp.grisClaro,
+      backgroundColor: ColoresApp.fondoGeneral,
 
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _seccion,
-        backgroundColor: Colors.white,
-        indicatorColor: ColoresApp.verdeMenta,
-        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-        onDestinationSelected: _seleccionarSeccion,
-        destinations: [
-          const NavigationDestination(
-            icon: Icon(Icons.home_outlined),
-            selectedIcon: Icon(Icons.home, color: ColoresApp.verdeAzulado),
-            label: 'Inicio',
-          ),
-
-          const NavigationDestination(
-            icon: Icon(Icons.work_outline),
-            selectedIcon: Icon(Icons.work, color: ColoresApp.verdeAzulado),
-            label: 'Mis servicios',
-          ),
-
-          NavigationDestination(
-            icon: Badge(
-              isLabelVisible: _notificacionesSinLeer > 0,
-              backgroundColor: ColoresApp.coral,
-              label: Text(
-                _notificacionesSinLeer > 9 ? '9+' : '$_notificacionesSinLeer',
-              ),
-              child: const Icon(Icons.notifications_none),
-            ),
-            selectedIcon: Badge(
-              isLabelVisible: _notificacionesSinLeer > 0,
-              backgroundColor: ColoresApp.coral,
-              label: Text(
-                _notificacionesSinLeer > 9 ? '9+' : '$_notificacionesSinLeer',
-              ),
-              child: const Icon(
-                Icons.notifications,
-                color: ColoresApp.verdeAzulado,
-              ),
-            ),
-            label: 'Notificaciones',
-          ),
-
-          const NavigationDestination(
-            icon: Icon(Icons.person_outline),
-            selectedIcon: Icon(Icons.person, color: ColoresApp.verdeAzulado),
-            label: 'Mi perfil',
-          ),
-        ],
+      bottomNavigationBar: _BarraNavegacionInferiorHelpi(
+        seccionActual: _seccion,
+        notificacionesSinLeer: _notificacionesSinLeer,
+        alSeleccionar: _seleccionarSeccion,
       ),
 
       body: SafeArea(
@@ -1684,18 +1100,25 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
               alCambiarSeccion: _seleccionarSeccion,
               alCambiarRol: _cambiarRol,
               alCambiarUbicacion: _cambiarUbicacion,
+              compactoUbicacion: _esPrestador,
             ),
 
             Expanded(
               child: LayoutBuilder(
                 builder: (context, espacio) {
-                  final margen = espacio.maxWidth < 600 ? 16.0 : 28.0;
+                  final compacto = espacio.maxWidth < 600;
+                  final margen = compacto ? 16.0 : 20.0;
 
                   return SingleChildScrollView(
-                    padding: EdgeInsets.all(margen),
+                    padding: EdgeInsets.fromLTRB(
+                      margen,
+                      compacto ? 14 : 20,
+                      margen,
+                      margen,
+                    ),
                     child: Center(
                       child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 1280),
+                        constraints: const BoxConstraints(maxWidth: 1120),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
@@ -1711,6 +1134,170 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _BarraNavegacionInferiorHelpi extends StatelessWidget {
+  const _BarraNavegacionInferiorHelpi({
+    required this.seccionActual,
+    required this.notificacionesSinLeer,
+    required this.alSeleccionar,
+  });
+
+  final int seccionActual;
+  final int notificacionesSinLeer;
+  final ValueChanged<int> alSeleccionar;
+
+  @override
+  Widget build(BuildContext context) {
+    final destinos = <(IconData, IconData, String, bool)>[
+      (Icons.home_outlined, Icons.home_rounded, 'Inicio', false),
+      (Icons.work_outline_rounded, Icons.work_rounded, 'Mis servicios', false),
+      (
+        Icons.notifications_none_rounded,
+        Icons.notifications_rounded,
+        'Notificaciones',
+        true,
+      ),
+      (Icons.person_outline_rounded, Icons.person_rounded, 'Mi perfil', false),
+    ];
+
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        color: ColoresApp.blanco,
+        border: Border(top: BorderSide(color: ColoresApp.bordeSuave)),
+        boxShadow: [
+          BoxShadow(
+            color: Color(0x0A102847),
+            blurRadius: 10,
+            offset: Offset(0, -2),
+          ),
+        ],
+      ),
+      child: SafeArea(
+        top: false,
+        child: SizedBox(
+          height: 66,
+          child: Row(
+            children: [
+              for (var i = 0; i < destinos.length; i++)
+                Expanded(
+                  child: _ItemNavegacionInferior(
+                    icono: destinos[i].$1,
+                    iconoActivo: destinos[i].$2,
+                    etiqueta: destinos[i].$3,
+                    activo: seccionActual == i,
+                    contadorBadge: destinos[i].$4 ? notificacionesSinLeer : 0,
+                    alTocar: () => alSeleccionar(i),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ItemNavegacionInferior extends StatelessWidget {
+  const _ItemNavegacionInferior({
+    required this.icono,
+    required this.iconoActivo,
+    required this.etiqueta,
+    required this.activo,
+    required this.contadorBadge,
+    required this.alTocar,
+  });
+
+  final IconData icono;
+  final IconData iconoActivo;
+  final String etiqueta;
+  final bool activo;
+  final int contadorBadge;
+  final VoidCallback alTocar;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = activo
+        ? ColoresApp.turquesaPrincipal
+        : ColoresApp.textoSecundario;
+
+    return Semantics(
+      button: true,
+      selected: activo,
+      label: contadorBadge > 0
+          ? '$etiqueta ($contadorBadge sin leer)'
+          : etiqueta,
+      child: InkWell(
+        onTap: alTocar,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Icon(activo ? iconoActivo : icono, size: 23, color: color),
+                  if (contadorBadge > 0)
+                    Positioned(
+                      top: -5,
+                      right: -8,
+                      child: Container(
+                        key: const Key('badge_notificaciones_inferior'),
+                        constraints: const BoxConstraints(
+                          minWidth: 18,
+                          minHeight: 18,
+                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        decoration: BoxDecoration(
+                          color: ColoresApp.azulMarino,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: ColoresApp.blanco,
+                            width: 1.5,
+                          ),
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          contadorBadge > 9 ? '9+' : '$contadorBadge',
+                          style: const TextStyle(
+                            color: ColoresApp.blanco,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            height: 1.0,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 3),
+              Text(
+                etiqueta,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: activo ? FontWeight.w700 : FontWeight.w500,
+                  color: color,
+                ),
+              ),
+              const SizedBox(height: 3),
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                width: activo ? 24 : 0,
+                height: 3,
+                decoration: BoxDecoration(
+                  color: ColoresApp.turquesaPrincipal,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

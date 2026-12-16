@@ -84,7 +84,7 @@ class _EstadoPantallaPersonalizar extends State<PantallaPersonalizar> {
         maxWidth: 512,
         maxHeight: 512,
         imageQuality: 75,
-        requestFullMetadata: false,
+        requestFullMetadata: true,
       );
 
       if (imagen == null) return;

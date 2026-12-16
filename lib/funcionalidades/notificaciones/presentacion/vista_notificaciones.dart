@@ -1,8 +1,14 @@
+import 'dart:async';
+
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../../nucleo/componentes/componentes_helpi.dart';
+import '../../../nucleo/servicios/navegacion_notificaciones.dart';
+import '../../../nucleo/servicios/servicio_notificaciones.dart';
 import '../../../nucleo/tema/colores_app.dart';
-import '../../solicitudes/presentacion/pantalla_detalle_servicio.dart';
 import '../datos/repositorio_notificaciones.dart';
 
 class VistaNotificaciones extends StatefulWidget {
@@ -27,6 +33,7 @@ class _EstadoVistaNotificaciones extends State<VistaNotificaciones> {
   String? _idAbriendo;
   String? _error;
   String? _cursor;
+  StreamSubscription<EventoNotificacionPush>? _subPush;
 
   int get _sinLeer =>
       _notificaciones.where((item) => item['leida'] != true).length;
@@ -35,6 +42,17 @@ class _EstadoVistaNotificaciones extends State<VistaNotificaciones> {
   void initState() {
     super.initState();
     _cargar();
+    _subPush = ServicioNotificaciones.eventosActualizacion.listen((_) {
+      if (mounted && !_cargandoInicial && !_cargandoMas) {
+        _cargar();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _subPush?.cancel();
+    super.dispose();
   }
 
   Future<void> _cargar({bool mas = false}) async {
@@ -105,63 +123,33 @@ class _EstadoVistaNotificaciones extends State<VistaNotificaciones> {
         '${dos(fecha.hour)}:${dos(fecha.minute)}';
   }
 
-  IconData _iconoPorTipo(String? tipo) {
-    switch (tipo) {
-      case 'solicitud_aceptada':
-        return Icons.handshake_outlined;
-      case 'servicio_iniciado':
-        return Icons.play_circle_outline_rounded;
-      case 'finalizacion_solicitada':
-        return Icons.fact_check_outlined;
-      case 'servicio_completado':
-        return Icons.verified_outlined;
-      case 'servicio_cancelado':
-        return Icons.cancel_outlined;
-      case 'aviso_admin':
-        return Icons.campaign_outlined;
-      default:
-        return Icons.notifications_outlined;
-    }
-  }
+  IconData _iconoPorTipo(String? tipo) =>
+      NavegacionNotificaciones.iconoPorTipo(tipo);
 
-  String _tituloFallback(Map<String, dynamic> item) {
-    final titulo = (item['titulo'] ?? '').toString().trim();
-    if (titulo.isNotEmpty) return titulo;
-
-    switch (item['tipo']?.toString()) {
-      case 'solicitud_aceptada':
-        return 'Solicitud aceptada';
-      case 'servicio_iniciado':
-        return 'Servicio iniciado';
-      case 'finalizacion_solicitada':
-        return 'Confirmación de finalización pendiente';
-      case 'servicio_completado':
-        return 'Servicio completado';
-      case 'servicio_cancelado':
-        return 'Servicio cancelado';
-      default:
-        return 'Aviso del servicio';
-    }
-  }
+  String _tituloFallback(Map<String, dynamic> item) =>
+      NavegacionNotificaciones.tituloFallback(item);
 
   Future<void> _abrirNotificacion(Map<String, dynamic> item) async {
     if (_abriendoAviso) return;
 
     final idNotificacion = (item['id'] ?? '').toString().trim();
-    final solicitudId = (item['solicitudId'] ?? '').toString().trim();
+    final uidActual = Firebase.apps.isNotEmpty
+        ? FirebaseAuth.instance.currentUser?.uid
+        : item['uid']?.toString();
 
-    // Avisos del administrador: se muestran y se marcan como leídos.
-    if (item['tipo']?.toString() == 'aviso_admin') {
-      informacion(
-        context,
-        _tituloFallback(item),
-        (item['mensaje'] ?? '').toString(),
-      );
+    setState(() {
+      _abriendoAviso = true;
+      _idAbriendo = idNotificacion;
+    });
 
-      if (item['leida'] != true && idNotificacion.isNotEmpty) {
-        try {
-          await _repositorio.marcarLeida(idNotificacion);
-          if (!mounted) return;
+    try {
+      await NavegacionNotificaciones.abrir(
+        context: context,
+        datos: item,
+        uidAutenticado: uidActual,
+        repositorioNotificaciones: _repositorio,
+        alActualizarLectura: () {
+          if (!mounted || idNotificacion.isEmpty) return;
           setState(() {
             final indice = _notificaciones.indexWhere(
               (elemento) => elemento['id']?.toString() == idNotificacion,
@@ -170,67 +158,17 @@ class _EstadoVistaNotificaciones extends State<VistaNotificaciones> {
               _notificaciones[indice] = {
                 ..._notificaciones[indice],
                 'leida': true,
+                'fechaLectura':
+                    _notificaciones[indice]['fechaLectura'] ??
+                    DateTime.now().toIso8601String(),
               };
             }
           });
           widget.alCambiarSinLeer?.call();
-        } catch (_) {
-          // Si falla, el aviso seguirá como no leído; no es crítico.
-        }
-      }
-      return;
-    }
-
-    if (solicitudId.isEmpty) {
-      aviso(
-        context,
-        'Esta notificación no tiene un servicio válido relacionado.',
-      );
-      return;
-    }
-
-    setState(() {
-      _abriendoAviso = true;
-      _idAbriendo = idNotificacion;
-    });
-
-    try {
-      if (item['leida'] != true && idNotificacion.isNotEmpty) {
-        final actualizada = await _repositorio.marcarLeida(idNotificacion);
-
-        if (!mounted) return;
-
-        setState(() {
-          final indice = _notificaciones.indexWhere(
-            (elemento) => elemento['id']?.toString() == idNotificacion,
-          );
-          if (indice != -1) {
-            _notificaciones[indice] = {
-              ..._notificaciones[indice],
-              ...?actualizada,
-              'leida': true,
-              'fechaLectura':
-                  actualizada?['fechaLectura'] ??
-                  _notificaciones[indice]['fechaLectura'] ??
-                  DateTime.now().toIso8601String(),
-            };
-          }
-        });
-
-        widget.alCambiarSinLeer?.call();
-      }
-
-      if (!mounted) return;
-
-      await Navigator.of(context).push<bool>(
-        MaterialPageRoute<bool>(
-          builder: (_) => PantallaDetalleServicio(id: solicitudId),
-        ),
+        },
       );
 
       if (!mounted) return;
-
-      // Actualiza la lista al regresar del detalle del servicio
       await _cargar();
     } catch (error) {
       if (!mounted) return;
@@ -249,6 +187,114 @@ class _EstadoVistaNotificaciones extends State<VistaNotificaciones> {
         });
       }
     }
+  }
+
+  Widget _bannerPermisoPush() {
+    return ValueListenableBuilder<EstadoPermisoPush>(
+      valueListenable: ServicioNotificaciones.estadoPermiso,
+      builder: (context, estado, _) {
+        if (estado == EstadoPermisoPush.concedido ||
+            estado == EstadoPermisoPush.desconocido) {
+          return const SizedBox.shrink();
+        }
+
+        String titulo;
+        String descripcion;
+        String? textoBoton;
+        VoidCallback? accion;
+
+        switch (estado) {
+          case EstadoPermisoPush.pendiente:
+            titulo = 'Activa las notificaciones';
+            descripcion =
+                'Recibe avisos sobre tus servicios, nuevas solicitudes cercanas y actualizaciones importantes.';
+            textoBoton = 'Activar notificaciones';
+            accion = () async {
+              final uid = Firebase.apps.isNotEmpty
+                  ? FirebaseAuth.instance.currentUser?.uid
+                  : null;
+              await ServicioNotificaciones.mostrarDialogoPermisoSiCorresponde(
+                context,
+                uid: uid,
+                forzar: true,
+              );
+            };
+          case EstadoPermisoPush.rechazado:
+            titulo = 'Notificaciones desactivadas';
+            descripcion =
+                'Puedes seguir viendo tus avisos aquí en la campanita o activar las notificaciones cuando lo desees.';
+            textoBoton = 'Activar notificaciones';
+            accion = () => ServicioNotificaciones.solicitarPermisoYRegistrar();
+          case EstadoPermisoPush.bloqueado:
+            titulo = 'Notificaciones bloqueadas';
+            descripcion = kIsWeb
+                ? 'Habilita las notificaciones para este sitio desde la configuración de tu navegador.'
+                : 'Las notificaciones están bloqueadas en el dispositivo. Puedes habilitarlas en los ajustes.';
+            textoBoton = kIsWeb ? null : 'Abrir ajustes';
+            accion = kIsWeb
+                ? null
+                : () => ServicioNotificaciones.abrirAjustesDispositivo();
+          case EstadoPermisoPush.incompatible:
+            titulo = 'Navegador sin soporte para avisos push';
+            descripcion =
+                'Este navegador no admite notificaciones push, pero tus avisos internos seguirán disponibles aquí.';
+          case EstadoPermisoPush.sinVapid:
+            titulo = 'Avisos push web pendientes de clave VAPID';
+            descripcion =
+                'Tu centro interno de notificaciones funciona normalmente. Para activar avisos push en Chrome se requiere configurar la clave pública VAPID.';
+          case EstadoPermisoPush.concedido:
+          case EstadoPermisoPush.desconocido:
+            return const SizedBox.shrink();
+        }
+
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 16),
+          child: TarjetaHelpi(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.notifications_active_outlined,
+                      color: ColoresApp.verdeAzulado,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        titulo,
+                        style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                          color: ColoresApp.azulMarino,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  descripcion,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    color: ColoresApp.grisOscuro,
+                    height: 1.35,
+                  ),
+                ),
+                if (textoBoton != null && accion != null) ...[
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    onPressed: accion,
+                    icon: const Icon(Icons.notifications_outlined, size: 18),
+                    label: Text(textoBoton),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   Widget _badgeLectura(bool leida) {
@@ -547,6 +593,7 @@ class _EstadoVistaNotificaciones extends State<VistaNotificaciones> {
           ],
         ),
         const SizedBox(height: 20),
+        _bannerPermisoPush(),
         if (_error != null)
           Padding(
             padding: const EdgeInsets.only(bottom: 16),

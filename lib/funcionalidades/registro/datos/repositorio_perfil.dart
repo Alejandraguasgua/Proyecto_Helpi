@@ -30,6 +30,12 @@ class RepositorioPerfil {
     'terminos_y_privacidad_helpi',
   };
 
+  /// Indica si el prestador está disponible para recibir y aceptar nuevas solicitudes.
+  /// Mantiene compatibilidad con cuentas existentes que aún no tienen el campo.
+  static bool estaDisponibleParaTrabajar(Map<String, dynamic>? perfil) {
+    return perfil?['disponibleParaTrabajar'] != false;
+  }
+
   static bool tieneAceptacionVigente(
     Map<String, dynamic>? perfil, {
     String? uidAutenticado,
@@ -172,6 +178,7 @@ class RepositorioPerfil {
       'sector',
       'presentacion',
       'disponibilidad',
+      'disponibleParaTrabajar',
       'habilidades',
       'categorias',
     };
@@ -190,18 +197,23 @@ class RepositorioPerfil {
       datos: cargaUtil,
     );
 
-    // 2. Sincroniza únicamente los campos editables en Firestore sin sobrescribir campos protegidos
-    await FirebaseFirestore.instance
-        .collection('usuarios')
-        .doc(usuario.uid)
-        .set({
-          ...cargaUtil,
-          'fechaActualizacion': FieldValue.serverTimestamp(),
-        }, SetOptions(merge: true));
+    // 2. Sincroniza en Firestore sin fallar si el backend ya confirmó el cambio.
+    try {
+      await FirebaseFirestore.instance
+          .collection('usuarios')
+          .doc(usuario.uid)
+          .set({
+            ...cargaUtil,
+            'fechaActualizacion': FieldValue.serverTimestamp(),
+          }, SetOptions(merge: true))
+          .timeout(const Duration(seconds: 10));
 
-    final leido = await leer();
-    if (leido != null) {
-      return leido;
+      final leido = await leer();
+      if (leido != null) {
+        return leido;
+      }
+    } catch (error) {
+      debugPrint('Sincronización secundaria de perfil omitida: $error');
     }
 
     final datosServidor = respuesta['datos'];
@@ -274,7 +286,8 @@ class RepositorioPerfil {
     final documento = await FirebaseFirestore.instance
         .collection('usuarios')
         .doc(usuario.uid)
-        .get(const GetOptions(source: Source.server));
+        .get(const GetOptions(source: Source.server))
+        .timeout(const Duration(seconds: 15));
 
     final datos = documento.data();
 

@@ -26,6 +26,7 @@ function elegirPasarela() {
 }
 const { crearCorreo, crearSms } = require('./mensajeria');
 const { crearRuteador } = require('./rutas');
+const { ServicioGeoapify } = require('./geoapify');
 
 function crearAplicacion({
   almacen,
@@ -33,6 +34,7 @@ function crearAplicacion({
   db,
   pasarela = elegirPasarela(),
   correo = crearCorreo(),
+  geoapify = new ServicioGeoapify(),
   sms = crearSms(),
   ruteador = crearRuteador(),
 }) {
@@ -50,13 +52,30 @@ function crearAplicacion({
     process.env.CORS_ORIGINS || 'http://localhost:5000'
   )
     .split(',')
-    .map((origen) => origen.trim());
+    .map((origen) => origen.trim())
+    .filter(Boolean);
 
-  // Permite conexiones desde los orígenes configurados.
+  const permiteLocalhostDesarrollo =
+    process.env.CORS_ALLOW_LOCALHOST === 'true' ||
+    (process.env.CORS_ALLOW_LOCALHOST !== 'false' &&
+      process.env.NODE_ENV !== 'production') ||
+    origenes.includes('http://localhost:*') ||
+    origenes.includes('http://127.0.0.1:*');
+
+  const esOrigenLocal = (origen) =>
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origen);
+
+  // Permite conexiones desde los orígenes configurados (y puertos locales en desarrollo).
   aplicacion.use((solicitud, respuesta, siguiente) => {
     const origen = solicitud.get('origin');
+    const autorizado =
+      !origen ||
+      origenes.includes(origen) ||
+      (permiteLocalhostDesarrollo && esOrigenLocal(origen));
 
-    if (origen && !origenes.includes(origen)) {
+    respuesta.vary('Origin');
+
+    if (!autorizado) {
       return respuesta.status(403).json({
         mensaje: 'Origen no autorizado.',
       });
@@ -66,17 +85,17 @@ function crearAplicacion({
       respuesta.set('Access-Control-Allow-Origin', origen);
     }
 
-    respuesta.vary('Origin');
-
     respuesta.set(
       'Access-Control-Allow-Headers',
-      'Authorization,Content-Type',
+      'Authorization,Content-Type,Accept',
     );
 
     respuesta.set(
       'Access-Control-Allow-Methods',
       'GET,POST,PATCH,DELETE,OPTIONS',
     );
+
+    respuesta.set('Access-Control-Max-Age', '600');
 
     if (solicitud.method === 'OPTIONS') {
       return respuesta.sendStatus(204);
@@ -271,13 +290,13 @@ function crearAplicacion({
     siguiente();
   });
 
-  function registrarRuta(metodo, ruta, operacion) {
+  function registrarRuta(metodo, ruta, operacion, codigo = 200) {
     aplicacion[metodo](
       `/api${ruta}`,
       async (solicitud, respuesta, siguiente) => {
         try {
           const resultado = await operacion(solicitud);
-          respuesta.json(resultado);
+          respuesta.status(codigo).json(resultado);
         } catch (error) {
           siguiente(error);
         }
@@ -365,34 +384,13 @@ function crearAplicacion({
     }),
   );
 
-  registrarRuta('get', '/perfiles/:id', async (solicitud) => {
-    const idPerfil = identificador(solicitud);
-    const perfil = await almacen.get(`usuarios/${idPerfil}`);
-
-    exigir(
-      perfil && !estaSuspendido(perfil),
-      'El perfil no está disponible.',
-      404,
-    );
-
-    // Devuelve únicamente los datos públicos del perfil (nunca teléfono, correo ni términos).
-    return {
-      datos: {
-        uid: perfil.uid ?? idPerfil,
-        nombre: perfil.nombre,
-        rol: perfil.rol ?? 'solicitante',
-        ciudad: perfil.ciudad ?? '',
-        sector: perfil.sector ?? '',
-        presentacion: perfil.presentacion ?? '',
-        disponibilidad: perfil.disponibilidad ?? '',
-        habilidades: perfil.habilidades ?? '',
-        categorias: perfil.categorias ?? [],
-        fotoUrl: perfil.fotoUrl ?? '',
-        promedio: perfil.promedio ?? null,
-        totalCalificaciones: perfil.totalCalificaciones ?? 0,
-      },
-    };
-  });
+  registrarRuta('get', '/perfiles/:id', async (solicitud) => ({
+    datos: await servicio.obtenerPerfilPublico(
+      solicitud.usuario.uid,
+      identificador(solicitud),
+      { rol: solicitud.query.rol },
+    ),
+  }));
 
   registrarRuta(
     'get',
@@ -603,6 +601,20 @@ function crearAplicacion({
     servicio.enviarSolicitudProveedor(solicitud.usuario.uid, solicitud.body),
   );
 
+  // --- Búsqueda y geocodificación de ubicaciones (Geoapify) ---
+
+  registrarRuta('get', '/ubicaciones/autocompletar', (solicitud) =>
+    geoapify.autocompletar(solicitud.usuario.uid, solicitud.query),
+  );
+
+  registrarRuta('get', '/ubicaciones/buscar', (solicitud) =>
+    geoapify.buscar(solicitud.usuario.uid, solicitud.query),
+  );
+
+  registrarRuta('get', '/ubicaciones/inversa', (solicitud) =>
+    geoapify.inversa(solicitud.usuario.uid, solicitud.query),
+  );
+
   // --- Ruta por calles (se dibuja dentro de la app) ---
 
   registrarRuta('get', '/ruta', async (solicitud) => {
@@ -670,6 +682,18 @@ function crearAplicacion({
     servicio.avisosAdminPendientes(solicitud.usuario.uid),
   );
 
+  // Preferencias privadas de avisos de solicitudes cercanas (solo del UID autenticado).
+  registrarRuta('get', '/notificaciones/preferencias', (solicitud) =>
+    servicio.obtenerPreferenciasNotificaciones(solicitud.usuario.uid),
+  );
+
+  registrarRuta('patch', '/notificaciones/preferencias', (solicitud) =>
+    servicio.actualizarPreferenciasNotificaciones(
+      solicitud.usuario.uid,
+      solicitud.body,
+    ),
+  );
+
   registrarRuta(
     'patch',
     '/notificaciones/:id',
@@ -688,14 +712,66 @@ function crearAplicacion({
       4096,
     );
 
+    const plataformasValidas = new Set(['android', 'web', 'ios', 'desconocida']);
+    const plataformaRaw = String(solicitud.body.plataforma || 'desconocida')
+      .trim()
+      .toLowerCase();
+    const plataforma = plataformasValidas.has(plataformaRaw)
+      ? plataformaRaw
+      : 'desconocida';
+
     const clave = createHash('sha256')
       .update(token)
       .digest('hex');
 
+    // Si el token rotó, retira el token anterior solo si pertenecía al mismo usuario.
+    const tokenAnterior = solicitud.body.tokenAnterior;
+    if (
+      typeof tokenAnterior === 'string' &&
+      tokenAnterior.trim().length >= 20 &&
+      tokenAnterior.trim() !== token
+    ) {
+      const claveAnterior = createHash('sha256')
+        .update(tokenAnterior.trim())
+        .digest('hex');
+      const docAnterior = await almacen.get(`dispositivos/${claveAnterior}`);
+      if (docAnterior && docAnterior.uid === solicitud.usuario.uid) {
+        if (typeof almacen.delete === 'function') {
+          await almacen.delete(`dispositivos/${claveAnterior}`);
+        } else if (db) {
+          await db.doc(`dispositivos/${claveAnterior}`).delete();
+        }
+      }
+    }
+
+    const ahoraIso = new Date().toISOString();
     await almacen.set(`dispositivos/${clave}`, {
+      id: clave,
       uid: solicitud.usuario.uid,
       token,
+      plataforma,
+      actualizadoEn: ahoraIso,
     });
+
+    return { correcto: true, plataforma, actualizadoEn: ahoraIso };
+  });
+
+  registrarRuta('delete', '/dispositivos', async (solicitud) => {
+    const tokenCrudo = solicitud.body?.token ?? solicitud.query?.token;
+    const token = texto(tokenCrudo, 'Token', 20, 4096);
+
+    const clave = createHash('sha256')
+      .update(token)
+      .digest('hex');
+
+    const existente = await almacen.get(`dispositivos/${clave}`);
+    if (existente && existente.uid === solicitud.usuario.uid) {
+      if (typeof almacen.delete === 'function') {
+        await almacen.delete(`dispositivos/${clave}`);
+      } else if (db) {
+        await db.doc(`dispositivos/${clave}`).delete();
+      }
+    }
 
     return { correcto: true };
   });
@@ -721,7 +797,11 @@ function crearAplicacion({
     const uid = solicitud.usuario.uid;
     const destino = identificador(solicitud);
 
-    await db.doc(`bloqueos/${uid}_${destino}`).delete();
+    if (typeof almacen.delete === 'function') {
+      await almacen.delete(`bloqueos/${uid}_${destino}`);
+    } else {
+      await db.doc(`bloqueos/${uid}_${destino}`).delete();
+    }
 
     return { correcto: true };
   });
@@ -857,6 +937,59 @@ function crearAplicacion({
       const admin = verificarAdministrador(solicitud);
 
       return servicio.atenderReporteAdmin(
+        admin,
+        identificador(solicitud),
+        solicitud.body,
+      );
+    },
+  );
+
+  // --- Reclamos de servicios ---
+
+  registrarRuta(
+    'post',
+    '/solicitudes/:id/reclamos',
+    (solicitud) =>
+      servicio.crearReclamo(
+        solicitud.usuario.uid,
+        identificador(solicitud),
+        solicitud.body,
+      ),
+    201,
+  );
+
+  registrarRuta('get', '/solicitudes/:id/reclamos', (solicitud) =>
+    servicio.listarMisReclamosDeServicio(
+      solicitud.usuario.uid,
+      identificador(solicitud),
+    ),
+  );
+
+  registrarRuta('get', '/reclamos/:id', (solicitud) =>
+    servicio.obtenerReclamo(
+      solicitud.usuario.uid,
+      identificador(solicitud),
+      { esAdmin: solicitud.usuario.admin === true },
+    ),
+  );
+
+  registrarRuta('get', '/admin/reclamos', async (solicitud) => {
+    verificarAdministrador(solicitud);
+
+    return servicio.listarReclamosAdmin({
+      estado: solicitud.query.estado,
+      cursor: solicitud.query.cursor,
+      limite: solicitud.query.limite,
+    });
+  });
+
+  registrarRuta(
+    'patch',
+    '/admin/reclamos/:id',
+    async (solicitud) => {
+      const admin = verificarAdministrador(solicitud);
+
+      return servicio.atenderReclamoAdmin(
         admin,
         identificador(solicitud),
         solicitud.body,

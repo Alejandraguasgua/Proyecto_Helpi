@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
-import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart';
 
 import 'firebase_options.dart';
+import 'nucleo/servicios/configuracion_mapbox.dart';
 import 'nucleo/tema/tema_app.dart';
 import 'nucleo/servicios/servicio_notificaciones.dart';
 import 'funcionalidades/bienvenida/presentacion/pantalla_logo.dart';
@@ -18,15 +19,9 @@ Future<void> main() async {
     debugPrint('No se pudo cargar .env.mapbox');
   }
 
-  final String token =
-      (dotenv.isInitialized ? dotenv.maybeGet('MAPBOX_ACCESS_TOKEN') : null)
-          ?.trim() ??
-      '';
-
-  if (token.isNotEmpty &&
-      token != 'PEGA_AQUI_MI_TOKEN_PUBLICO_PK' &&
-      token.startsWith('pk.')) {
-    MapboxOptions.setAccessToken(token);
+  final validacionMapbox = ConfiguracionMapbox.leerTokenActual();
+  if (validacionMapbox.estado == EstadoTokenMapbox.valido) {
+    ConfiguracionMapbox.aplicarTokenNativoSiCorresponde(validacionMapbox.token);
   }
 
   // Inicialización de Firebase.
@@ -42,7 +37,10 @@ Future<void> main() async {
   debugPrint('Proyecto Firebase: ${Firebase.app().options.projectId}');
   debugPrint('App ID: ${Firebase.app().options.appId}');
 
-  //Notificaciones desactivadas temporalmente.
+  if (!kIsWeb) {
+    FirebaseMessaging.onBackgroundMessage(manejadorSegundoPlanoHelpi);
+  }
+
   await ServicioNotificaciones.iniciar();
 
   runApp(const MyApp());

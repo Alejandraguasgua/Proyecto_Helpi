@@ -1,13 +1,139 @@
 import 'dart:async';
-import 'dart:convert';
+import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
-import 'package:http/http.dart' as http;
-import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart' hide Size;
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart' as ll;
+import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart'
+    hide Size, MapOptions;
 
 import '../../../nucleo/componentes/componentes_helpi.dart';
+import '../../../nucleo/componentes/mapa_mapbox_web.dart';
+import '../../../nucleo/servicios/cliente_api.dart';
+import '../../../nucleo/servicios/configuracion_mapbox.dart';
+import '../../../nucleo/servicios/repositorio_ubicaciones.dart';
+import '../../../nucleo/servicios/servicio_gps.dart';
 import '../../../nucleo/tema/colores_app.dart';
+
+enum _OrigenMovimientoUbicacion {
+  inicializacion,
+  gps,
+  busqueda,
+  toque,
+  manual,
+}
+
+/// Diagnóstico local en memoria (exclusivo de modo debug) para comparar las
+/// coordenadas a lo largo del pipeline sin persistir ni imprimir datos
+/// personales completos.
+class DiagnosticoUbicacionDebug {
+  DiagnosticoUbicacionDebug({
+    required this.operacionId,
+    required this.origen,
+    this.precisionMetros,
+    this.antiguedadMs,
+  });
+
+  final int operacionId;
+  final String origen;
+  double? precisionMetros;
+  int? antiguedadMs;
+
+  double? navegadorLat;
+  double? navegadorLng;
+  double? dartLat;
+  double? dartLng;
+  double? enviadoMapboxLat;
+  double? enviadoMapboxLng;
+  double? centroCamaraLat;
+  double? centroCamaraLng;
+  double? puntaMarcadorLat;
+  double? puntaMarcadorLng;
+  double? enviadoGeoapifyLat;
+  double? enviadoGeoapifyLng;
+  double? confirmadoLat;
+  double? confirmadoLng;
+
+  static double distanciaMetros(
+    double lat1,
+    double lng1,
+    double lat2,
+    double lng2,
+  ) {
+    const radioTierraM = 6371000.0;
+    final dLat = (lat2 - lat1) * math.pi / 180.0;
+    final dLng = (lng2 - lng1) * math.pi / 180.0;
+    final a =
+        math.sin(dLat / 2) * math.sin(dLat / 2) +
+        math.cos(lat1 * math.pi / 180.0) *
+            math.cos(lat2 * math.pi / 180.0) *
+            math.sin(dLng / 2) *
+            math.sin(dLng / 2);
+    return radioTierraM * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a));
+  }
+
+  double? deltaMetros(
+    double? latA,
+    double? lngA,
+    double? latB,
+    double? lngB,
+  ) {
+    if (latA == null || lngA == null || latB == null || lngB == null) {
+      return null;
+    }
+    return distanciaMetros(latA, lngA, latB, lngB);
+  }
+
+  double? get deltaNavegadorADart =>
+      deltaMetros(navegadorLat, navegadorLng, dartLat, dartLng);
+
+  double? get deltaDartAMapbox =>
+      deltaMetros(dartLat, dartLng, enviadoMapboxLat, enviadoMapboxLng);
+
+  double? get deltaMapboxACamara => deltaMetros(
+    enviadoMapboxLat,
+    enviadoMapboxLng,
+    centroCamaraLat,
+    centroCamaraLng,
+  );
+
+  double? get deltaCamaraAPuntaMarcador => deltaMetros(
+    centroCamaraLat,
+    centroCamaraLng,
+    puntaMarcadorLat,
+    puntaMarcadorLng,
+  );
+
+  double? get deltaMapboxAGeoapify => deltaMetros(
+    enviadoMapboxLat,
+    enviadoMapboxLng,
+    enviadoGeoapifyLat,
+    enviadoGeoapifyLng,
+  );
+
+  double? get deltaOrigenAConfirmado => deltaMetros(
+    dartLat ?? enviadoMapboxLat,
+    dartLng ?? enviadoMapboxLng,
+    confirmadoLat,
+    confirmadoLng,
+  );
+
+  /// Resumen sin coordenadas personales completas para consola debug.
+  String resumenSeguro() {
+    String fmt(double? m) => m == null ? '-' : '${m.toStringAsFixed(2)}m';
+    return '[DiagUbicacion#$operacionId origen=$origen '
+        'prec=${precisionMetros?.toStringAsFixed(1) ?? '-'}m '
+        'edad=${antiguedadMs ?? '-'}ms '
+        'dNavDart=${fmt(deltaNavegadorADart)} '
+        'dDartMap=${fmt(deltaDartAMapbox)} '
+        'dMapCam=${fmt(deltaMapboxACamara)} '
+        'dCamPin=${fmt(deltaCamaraAPuntaMarcador)} '
+        'dMapGeo=${fmt(deltaMapboxAGeoapify)} '
+        'dConf=${fmt(deltaOrigenAConfirmado)}]';
+  }
+}
 
 class _CoordenadaMapa {
   const _CoordenadaMapa({required this.latitud, required this.longitud});
@@ -15,29 +141,10 @@ class _CoordenadaMapa {
   final double latitud;
   final double longitud;
 
-  // Mapbox y GeoJSON reciben primero la longitud y luego la latitud.
   Point toMapboxPoint() => Point(coordinates: Position(longitud, latitud));
 
-  List<double> toGeoJsonPosition() => [longitud, latitud];
+  ll.LatLng toLatLng() => ll.LatLng(latitud, longitud);
 }
-
-class _ResultadoGeocodificacion {
-  const _ResultadoGeocodificacion({
-    required this.titulo,
-    required this.subtitulo,
-    required this.ciudad,
-    required this.sector,
-    required this.coordenada,
-  });
-
-  final String titulo;
-  final String subtitulo;
-  final String ciudad;
-  final String sector;
-  final _CoordenadaMapa coordenada;
-}
-
-enum _EstadoTokenMapbox { valido, ausente, privadoNoPermitido }
 
 class PantallaElegirUbicacion extends StatefulWidget {
   const PantallaElegirUbicacion({
@@ -46,12 +153,37 @@ class PantallaElegirUbicacion extends StatefulWidget {
     required this.sector,
     this.latitud,
     this.longitud,
+    this.direccionInicial,
+    this.repositorioUbicaciones,
+    this.servicioGps,
+    this.tileProviderMapa,
+    this.forzarMapaWeb = false,
+    this.forzarFalloEstiloPersonalizado = false,
   });
 
   final String ciudad;
   final String sector;
   final double? latitud;
   final double? longitud;
+  final String? direccionInicial;
+
+  /// Inyección opcional para pruebas automatizadas sin red real.
+  final RepositorioUbicaciones? repositorioUbicaciones;
+
+  /// Inyección opcional para pruebas automatizadas de GPS.
+  final ServicioGps? servicioGps;
+
+  /// Inyección opcional de teselas en memoria para pruebas del mapa.
+  final TileProvider? tileProviderMapa;
+
+  /// Permite probar el mapa interactivo en pruebas de widgets sin SDK nativo.
+  final bool forzarMapaWeb;
+
+  /// Simula fallo del estilo personalizado para validar fallback controlado.
+  final bool forzarFalloEstiloPersonalizado;
+
+  /// Última traza de diagnóstico en memoria (exclusivamente en `kDebugMode`).
+  static DiagnosticoUbicacionDebug? ultimoDiagnosticoDebug;
 
   @override
   State<PantallaElegirUbicacion> createState() =>
@@ -65,88 +197,121 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
     'Cuenca': _CoordenadaMapa(latitud: -2.9001, longitud: -79.0059),
   };
 
-  static const String _idFuenteMarcador = 'helpi_ubicacion_source';
-  static const String _idCapaHaloMarcador = 'helpi_ubicacion_halo';
-  static const String _idCapaCentroMarcador = 'helpi_ubicacion_centro';
   static const String _idInteraccionTap = 'helpi_ubicacion_tap';
+  static const Duration _debounceBusqueda = Duration(milliseconds: 450);
+  static const Duration _debounceInversa = Duration(milliseconds: 500);
 
-  late final TextEditingController _ciudad;
-  late final TextEditingController _sector;
   late final TextEditingController _busquedaDireccion;
+  late final FocusNode _focoBusqueda;
   late final ViewportController _controladorViewport;
-
-  final http.Client _clienteHttp = http.Client();
+  late final ControladorMapaMapboxWeb _controlMapaGlWeb;
+  late final MapController _controlMapaPruebas;
+  late final RepositorioUbicaciones _repoUbicaciones;
+  late final ServicioGps _servicioGps;
 
   late _CoordenadaMapa _punto;
+  late String _ciudadSeleccionada;
+  late String _sectorSeleccionado;
+  late String _direccionSecundaria;
+  String _nombreLugarSeleccionado = '';
+
   MapboxMap? _mapa;
 
   int _intentoMapa = 0;
-  bool _cargandoMapa = true;
+  String _estiloActual = ConfiguracionMapbox.estiloHelpi;
+  bool _usoRespaldoEstilo = false;
+  bool _cargandoMapa = false;
   bool _estiloCargado = false;
   String? _errorMapa;
 
-  bool _ajustarAlCentro = false;
   bool _buscandoDirecciones = false;
-  String? _errorBusqueda;
-  List<_ResultadoGeocodificacion> _sugerencias = const [];
+  bool _geocodificandoInversa = false;
+  String _ultimaConsultaBuscada = '';
+  int _secuenciaBusqueda = 0;
+  int _secuenciaInversa = 0;
+  int _idOperacionUbicacion = 0;
+  _OrigenMovimientoUbicacion _origenActual =
+      _OrigenMovimientoUbicacion.inicializacion;
+  DateTime? _ignorarIdleProgramaticoHasta;
+  bool _edicionManualActiva = false;
+  List<LugarSugerido> _sugerencias = const [];
+  DiagnosticoUbicacionDebug? _diagnosticoActual;
 
   bool _solicitandoUbicacionActual = false;
-  bool _esperandoUbicacionActual = false;
-  _CoordenadaMapa? _puntoAntesDeUbicacion;
-  String? _avisoUbicacionActual;
-  Timer? _temporizadorUbicacion;
+  int _secuenciaGps = 0;
+  bool _confirmando = false;
+
+  /// Mensaje único flotante (evita mostrar varios avisos simultáneos).
+  String? _avisoMensaje;
+  bool _avisoEsError = false;
+  VoidCallback? _accionAviso;
+  String? _etiquetaAccionAviso;
+
+  Timer? _temporizadorDebounceBusqueda;
+  Timer? _temporizadorDebounceInversa;
   Timer? _temporizadorCargaMapa;
 
   String _tokenPublico = '';
-  _EstadoTokenMapbox _estadoToken = _EstadoTokenMapbox.ausente;
+  EstadoTokenMapbox _estadoToken = EstadoTokenMapbox.ausente;
+
+  bool get _usarMapaGlWeb => kIsWeb && !widget.forzarMapaWeb;
+  bool get _usarMapaPruebas => !kIsWeb && widget.forzarMapaWeb;
 
   @override
   void initState() {
     super.initState();
-    _ciudad = TextEditingController(text: widget.ciudad);
-    _sector = TextEditingController(text: widget.sector);
     _busquedaDireccion = TextEditingController();
+    _focoBusqueda = FocusNode();
     _controladorViewport = ViewportController();
+    _controlMapaGlWeb = ControladorMapaMapboxWeb();
+    _controlMapaPruebas = MapController();
+    _repoUbicaciones =
+        widget.repositorioUbicaciones ?? RepositorioUbicaciones();
+    _servicioGps = widget.servicioGps ?? const ServicioGps();
 
-    final _CoordenadaMapa inicialCiudad =
-        _centrosCiudades[widget.ciudad.trim()] ?? _centrosCiudades['Riobamba']!;
+    _ciudadSeleccionada = widget.ciudad.trim();
+    _sectorSeleccionado = widget.sector.trim();
+    _direccionSecundaria = (widget.direccionInicial ?? '').trim();
+
+    final inicialCiudad =
+        _centrosCiudades[_ciudadSeleccionada] ?? _centrosCiudades['Riobamba']!;
     _punto = _CoordenadaMapa(
       latitud: widget.latitud ?? inicialCiudad.latitud,
       longitud: widget.longitud ?? inicialCiudad.longitud,
     );
 
-    _cargandoMapa = false;
+    if (widget.forzarFalloEstiloPersonalizado) {
+      _activarRespaldoEstilo(notificar: false);
+    }
+
     if (dotenv.isInitialized) {
-      _aplicarToken(dotenv.maybeGet('MAPBOX_ACCESS_TOKEN') ?? '');
+      _aplicarValidacionToken(ConfiguracionMapbox.leerTokenActual());
     } else {
       unawaited(_cargarEnvMapboxSiFalta());
     }
   }
 
-  void _aplicarToken(String valor) {
-    final String token = valor.trim();
-    if (token.startsWith('sk.')) {
-      _tokenPublico = '';
-      _estadoToken = _EstadoTokenMapbox.privadoNoPermitido;
-      _cargandoMapa = false;
-      return;
-    }
+  void _aplicarValidacionToken(
+    ({EstadoTokenMapbox estado, String token}) validacion,
+  ) {
+    _estadoToken = validacion.estado;
+    _tokenPublico = validacion.token;
 
-    if (token.isEmpty ||
-        token == 'PEGA_AQUI_MI_TOKEN_PUBLICO_PK' ||
-        !token.startsWith('pk.') ||
-        token.length <= 10) {
-      _tokenPublico = '';
-      _estadoToken = _EstadoTokenMapbox.ausente;
+    if (_estadoToken == EstadoTokenMapbox.valido) {
+      if (_usarMapaPruebas) {
+        _estiloCargado = true;
+        _cargandoMapa = false;
+      } else if (_usarMapaGlWeb) {
+        _cargandoMapa = true;
+        _iniciarTemporizadorCargaMapa();
+      } else {
+        ConfiguracionMapbox.aplicarTokenNativoSiCorresponde(_tokenPublico);
+        _cargandoMapa = true;
+        _iniciarTemporizadorCargaMapa();
+      }
+    } else {
       _cargandoMapa = false;
-      return;
     }
-
-    _tokenPublico = token;
-    _estadoToken = _EstadoTokenMapbox.valido;
-    _cargandoMapa = true;
-    MapboxOptions.setAccessToken(_tokenPublico);
-    _iniciarTemporizadorCargaMapa();
   }
 
   Future<void> _cargarEnvMapboxSiFalta() async {
@@ -157,63 +322,92 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
     }
     if (!mounted || !dotenv.isInitialized) return;
     setState(() {
-      _aplicarToken(dotenv.maybeGet('MAPBOX_ACCESS_TOKEN') ?? '');
+      _aplicarValidacionToken(ConfiguracionMapbox.leerTokenActual());
     });
   }
 
   @override
   void dispose() {
-    _temporizadorUbicacion?.cancel();
+    _temporizadorDebounceBusqueda?.cancel();
+    _temporizadorDebounceInversa?.cancel();
     _temporizadorCargaMapa?.cancel();
-    _clienteHttp.close();
     _controladorViewport.dispose();
-    _ciudad.dispose();
-    _sector.dispose();
+    _controlMapaPruebas.dispose();
     _busquedaDireccion.dispose();
+    _focoBusqueda.dispose();
     super.dispose();
+  }
+
+  void _mostrarAviso(
+    String? mensaje, {
+    bool esError = false,
+    String? etiquetaAccion,
+    VoidCallback? accion,
+  }) {
+    _avisoMensaje = mensaje;
+    _avisoEsError = esError;
+    _etiquetaAccionAviso = etiquetaAccion;
+    _accionAviso = accion;
   }
 
   void _iniciarTemporizadorCargaMapa() {
     _temporizadorCargaMapa?.cancel();
-    _temporizadorCargaMapa = Timer(const Duration(seconds: 15), () {
+    _temporizadorCargaMapa = Timer(const Duration(seconds: 12), () {
       if (!mounted || _estiloCargado) return;
+      if (!_usoRespaldoEstilo) {
+        _activarRespaldoEstilo();
+        return;
+      }
       setState(() {
         _cargandoMapa = false;
-        _errorMapa = 'El mapa tardó demasiado en responder. Verifica tu conexión o el token de Mapbox.';
+        _errorMapa = 'No pudimos cargar el mapa. Inténtalo nuevamente.';
       });
     });
   }
 
-  void _reintentarCargaMapa() {
-    if (_estadoToken != _EstadoTokenMapbox.valido) return;
+  void _activarRespaldoEstilo({bool notificar = true}) {
+    if (_usoRespaldoEstilo) return;
+    _usoRespaldoEstilo = true;
+    _estiloActual = ConfiguracionMapbox.estiloRespaldo;
+    _mostrarAviso('Usando mapa estándar.');
+    if (!notificar || !mounted) return;
     setState(() {
       _intentoMapa += 1;
       _mapa = null;
-      _estiloCargado = false;
-      _cargandoMapa = true;
+      _estiloCargado = _usarMapaPruebas;
+      _cargandoMapa = !_usarMapaPruebas;
       _errorMapa = null;
     });
-    _iniciarTemporizadorCargaMapa();
+    if (!_usarMapaPruebas) {
+      _iniciarTemporizadorCargaMapa();
+    }
   }
 
-  String _construirGeoJsonMarcador(_CoordenadaMapa coordenada) {
-    return jsonEncode({
-      'type': 'FeatureCollection',
-      'features': [
-        {
-          'type': 'Feature',
-          'geometry': {
-            'type': 'Point',
-            'coordinates': coordenada.toGeoJsonPosition(),
-          },
-          'properties': <String, dynamic>{},
-        },
-      ],
+  void _reintentarCargaMapa() {
+    if (_estadoToken != EstadoTokenMapbox.valido) return;
+    setState(() {
+      _intentoMapa += 1;
+      _mapa = null;
+      _estiloCargado = _usarMapaPruebas;
+      _cargandoMapa = !_usarMapaPruebas;
+      _errorMapa = null;
+      _mostrarAviso(null);
     });
+    if (!_usarMapaPruebas) {
+      _iniciarTemporizadorCargaMapa();
+    }
   }
 
   void _alCrearMapa(MapboxMap mapa) {
     _mapa = mapa;
+
+    // Oculta brújula y barra de escala que se superponían con el buscador
+    // flotante en Android, conservando logo y atribución legales de Mapbox.
+    try {
+      mapa.compass.updateSettings(CompassSettings(enabled: false));
+      mapa.scaleBar.updateSettings(ScaleBarSettings(enabled: false));
+    } catch (_) {}
+
     try {
       mapa.removeInteraction(_idInteraccionTap);
     } catch (_) {}
@@ -222,64 +416,19 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
       mapa.addInteraction(
         TapInteraction.onMap((MapContentGestureContext contexto) {
           if (!mounted) return;
-          final num lat = contexto.point.coordinates.lat;
-          final num lng = contexto.point.coordinates.lng;
-          _alSeleccionarPuntoManual(
-            _CoordenadaMapa(latitud: lat.toDouble(), longitud: lng.toDouble()),
-            moverCamara: false,
+          final nueva = _CoordenadaMapa(
+            latitud: contexto.point.coordinates.lat.toDouble(),
+            longitud: contexto.point.coordinates.lng.toDouble(),
           );
+          _seleccionarPorToque(nueva);
         }),
         interactionID: _idInteraccionTap,
       );
     } catch (_) {}
   }
 
-  Future<void> _alCargarEstilo(StyleLoadedEventData _) async {
+  void _alCargarEstilo(StyleLoadedEventData _) {
     _temporizadorCargaMapa?.cancel();
-    if (!mounted) return;
-
-    final MapboxMap? mapa = _mapa;
-    if (mapa == null) return;
-
-    try {
-      final String geoJson = _construirGeoJsonMarcador(_punto);
-      final bool existeFuente = await mapa.styleSourceExists(_idFuenteMarcador);
-      if (!existeFuente) {
-        await mapa.addSource(
-          GeoJsonSource(id: _idFuenteMarcador, data: geoJson),
-        );
-      } else {
-        await mapa.setStyleSourceProperty(_idFuenteMarcador, 'data', geoJson);
-      }
-
-      if (!await mapa.styleLayerExists(_idCapaHaloMarcador)) {
-        await mapa.addLayer(
-          CircleLayer(
-            id: _idCapaHaloMarcador,
-            sourceId: _idFuenteMarcador,
-            circleRadius: 15.0,
-            circleColor: ColoresApp.verdeAzulado.toARGB32(),
-            circleOpacity: 0.22,
-            circleStrokeWidth: 2.0,
-            circleStrokeColor: ColoresApp.blanco.toARGB32(),
-          ),
-        );
-      }
-
-      if (!await mapa.styleLayerExists(_idCapaCentroMarcador)) {
-        await mapa.addLayer(
-          CircleLayer(
-            id: _idCapaCentroMarcador,
-            sourceId: _idFuenteMarcador,
-            circleRadius: 7.5,
-            circleColor: ColoresApp.azulMarino.toARGB32(),
-            circleStrokeWidth: 2.5,
-            circleStrokeColor: ColoresApp.blanco.toARGB32(),
-          ),
-        );
-      }
-    } catch (_) {}
-
     if (!mounted) return;
     setState(() {
       _estiloCargado = true;
@@ -292,9 +441,7 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
     _temporizadorCargaMapa?.cancel();
     if (!mounted) return;
     if (_cargandoMapa) {
-      setState(() {
-        _cargandoMapa = false;
-      });
+      setState(() => _cargandoMapa = false);
     }
   }
 
@@ -302,33 +449,75 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
     if (!mounted) return;
     if (datosError.type == MapLoadErrorType.STYLE && !_estiloCargado) {
       _temporizadorCargaMapa?.cancel();
+      if (!_usoRespaldoEstilo) {
+        _activarRespaldoEstilo();
+        return;
+      }
       setState(() {
         _cargandoMapa = false;
-        _errorMapa = 'No se pudo cargar el estilo de Mapbox. Verifica que el token público sea válido y tenga conexión.';
+        _errorMapa = 'No pudimos cargar el mapa. Revisa tu conexión.';
       });
     }
   }
 
-  Future<void> _actualizarMarcador(_CoordenadaMapa coordenada) async {
-    final MapboxMap? mapa = _mapa;
-    if (mapa == null || !_estiloCargado) return;
-    try {
-      final bool existe = await mapa.styleSourceExists(_idFuenteMarcador);
-      if (!existe) return;
-      await mapa.setStyleSourceProperty(
-        _idFuenteMarcador,
-        'data',
-        _construirGeoJsonMarcador(coordenada),
-      );
-    } catch (_) {}
+  void _iniciarDiagnosticoDebug({
+    required _OrigenMovimientoUbicacion origen,
+    required _CoordenadaMapa coordenada,
+    double? precisionMetros,
+    int? antiguedadMs,
+    bool esLecturaGps = false,
+  }) {
+    if (!kDebugMode) return;
+    final diag = DiagnosticoUbicacionDebug(
+      operacionId: _idOperacionUbicacion,
+      origen: origen.name,
+      precisionMetros: precisionMetros,
+      antiguedadMs: antiguedadMs,
+    );
+    if (esLecturaGps) {
+      diag.navegadorLat = coordenada.latitud;
+      diag.navegadorLng = coordenada.longitud;
+    }
+    diag.dartLat = coordenada.latitud;
+    diag.dartLng = coordenada.longitud;
+    _diagnosticoActual = diag;
+    PantallaElegirUbicacion.ultimoDiagnosticoDebug = diag;
   }
 
   void _moverCamaraA(
     _CoordenadaMapa coordenada, {
-    double zoom = 14.5,
-    int duracionMs = 550,
+    required _OrigenMovimientoUbicacion origen,
+    double zoom = 15.5,
+    int duracionMs = 320,
   }) {
-    if (_estadoToken != _EstadoTokenMapbox.valido) return;
+    if (kDebugMode && _diagnosticoActual != null) {
+      _diagnosticoActual!
+        ..enviadoMapboxLat = coordenada.latitud
+        ..enviadoMapboxLng = coordenada.longitud;
+    }
+
+    // Protege contra eventos idle/moveend producidos por esta animación.
+    _ignorarIdleProgramaticoHasta = DateTime.now().add(
+      Duration(milliseconds: duracionMs + 400),
+    );
+
+    if (_estadoToken != EstadoTokenMapbox.valido) return;
+    if (_usarMapaPruebas) {
+      try {
+        _controlMapaPruebas.move(coordenada.toLatLng(), zoom);
+      } catch (_) {}
+      return;
+    }
+    if (_usarMapaGlWeb) {
+      _controlMapaGlWeb.moverA(
+        coordenada.latitud,
+        coordenada.longitud,
+        zoom: zoom,
+        origen: origen.name,
+      );
+      return;
+    }
+
     _controladorViewport.moveTo(
       CameraViewportState(center: coordenada.toMapboxPoint(), zoom: zoom),
       transition: FlyViewportTransition(
@@ -337,756 +526,649 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
     );
   }
 
-  Future<void> _alDetenerMapa(MapIdleEventData _) async {
-    final MapboxMap? mapa = _mapa;
+  /// Limpia inmediatamente la descripción anterior antes de identificar una
+  /// nueva coordenada para evitar mostrar sectores/direcciones obsoletos.
+  void _prepararEstadoIdentificandoDireccion() {
+    _nombreLugarSeleccionado = '';
+    _sectorSeleccionado = '';
+    _direccionSecundaria = '';
+    _geocodificandoInversa = true;
+  }
+
+  void _seleccionarPorToque(_CoordenadaMapa coordenada) {
+    FocusScope.of(context).unfocus();
+    _temporizadorDebounceInversa?.cancel();
+    _secuenciaGps += 1;
+    _idOperacionUbicacion += 1;
+    _origenActual = _OrigenMovimientoUbicacion.toque;
+    _iniciarDiagnosticoDebug(
+      origen: _OrigenMovimientoUbicacion.toque,
+      coordenada: coordenada,
+    );
+
+    setState(() {
+      _punto = coordenada;
+      _edicionManualActiva = false;
+      _solicitandoUbicacionActual = false;
+      _sugerencias = const [];
+      _mostrarAviso(null);
+      _prepararEstadoIdentificandoDireccion();
+    });
+
+    _moverCamaraA(
+      coordenada,
+      origen: _OrigenMovimientoUbicacion.toque,
+      zoom: 15.5,
+      duracionMs: 280,
+    );
+    _programarGeocodificacionInversa(coordenada, _idOperacionUbicacion);
+  }
+
+  Future<void> _alDetenerMapaNativo(MapIdleEventData _) async {
+    final mapa = _mapa;
     if (mapa == null || !mounted) return;
 
-    if (_esperandoUbicacionActual) {
-      try {
-        final CameraState estado = await mapa.getCameraState();
-        if (!mounted) return;
-        final double lat = estado.center.coordinates.lat.toDouble();
-        final double lng = estado.center.coordinates.lng.toDouble();
-        final _CoordenadaMapa? previo = _puntoAntesDeUbicacion;
-        final bool seMovio =
-            previo == null ||
-            (lat - previo.latitud).abs() > 0.0001 ||
-            (lng - previo.longitud).abs() > 0.0001;
-        if (seMovio) {
-          final _CoordenadaMapa nueva = _CoordenadaMapa(
-            latitud: lat,
-            longitud: lng,
-          );
-          _finalizarEsperaUbicacionActual(nueva);
-        }
-      } catch (_) {}
-      return;
-    }
-
-    if (!_ajustarAlCentro) return;
     try {
-      final CameraState estado = await mapa.getCameraState();
+      final estado = await mapa.getCameraState();
       if (!mounted) return;
-      final _CoordenadaMapa centro = _CoordenadaMapa(
-        latitud: estado.center.coordinates.lat.toDouble(),
-        longitud: estado.center.coordinates.lng.toDouble(),
+      final esProgramatico =
+          _ignorarIdleProgramaticoHasta != null &&
+          DateTime.now().isBefore(_ignorarIdleProgramaticoHasta!);
+      _alEstabilizarCentro(
+        _CoordenadaMapa(
+          latitud: estado.center.coordinates.lat.toDouble(),
+          longitud: estado.center.coordinates.lng.toDouble(),
+        ),
+        esManual: !esProgramatico,
       );
-      if ((centro.latitud - _punto.latitud).abs() < 0.00001 &&
-          (centro.longitud - _punto.longitud).abs() < 0.00001) {
-        return;
-      }
-      await _alSeleccionarPuntoManual(centro, moverCamara: false);
     } catch (_) {}
   }
 
-  void _finalizarEsperaUbicacionActual(_CoordenadaMapa coordenada) {
-    _temporizadorUbicacion?.cancel();
-    if (!mounted) return;
-    setState(() {
-      _esperandoUbicacionActual = false;
-      _solicitandoUbicacionActual = false;
-      _avisoUbicacionActual = null;
-      _punto = coordenada;
-    });
-    _actualizarMarcador(coordenada);
-    _geocodificarInversa(coordenada);
-  }
+  void _registrarCamaraDebug(_CoordenadaMapa centro) {
+    if (!kDebugMode || _diagnosticoActual == null) return;
+    _diagnosticoActual!
+      ..centroCamaraLat = centro.latitud
+      ..centroCamaraLng = centro.longitud;
 
-  Future<void> _alSeleccionarPuntoManual(
-    _CoordenadaMapa coordenada, {
-    bool moverCamara = false,
-  }) async {
-    setState(() {
-      _punto = coordenada;
-      _esperandoUbicacionActual = false;
-      _solicitandoUbicacionActual = false;
-      _avisoUbicacionActual = null;
-      _sugerencias = const [];
-    });
-    await _actualizarMarcador(coordenada);
-    if (moverCamara) {
-      _moverCamaraA(coordenada, zoom: 15.0);
+    if (_usarMapaGlWeb) {
+      final info = _controlMapaGlWeb.inspeccionarCamara();
+      if (info != null) {
+        final uLat = (info['unprojLat'] as num?)?.toDouble();
+        final uLng = (info['unprojLng'] as num?)?.toDouble();
+        if (uLat != null && uLng != null) {
+          _diagnosticoActual!
+            ..puntaMarcadorLat = uLat
+            ..puntaMarcadorLng = uLng;
+        }
+      }
+    } else {
+      _diagnosticoActual!
+        ..puntaMarcadorLat = centro.latitud
+        ..puntaMarcadorLng = centro.longitud;
     }
-    unawaited(_geocodificarInversa(coordenada));
+    debugPrint(_diagnosticoActual!.resumenSeguro());
   }
 
-  void _seleccionarCiudadPredefinida(String nombreCiudad) {
-    final _CoordenadaMapa? centro = _centrosCiudades[nombreCiudad];
-    if (centro == null) return;
+  void _alEstabilizarCentro(
+    _CoordenadaMapa centro, {
+    required bool esManual,
+  }) {
+    if (!esManual) {
+      // Un movimiento programático (GPS, búsqueda, toque, resize) NUNCA
+      // sobrescribe la coordenada fuente de verdad ni borra el lugar elegido.
+      _registrarCamaraDebug(centro);
+      return;
+    }
+
+    if ((centro.latitud - _punto.latitud).abs() < 0.00005 &&
+        (centro.longitud - _punto.longitud).abs() < 0.00005) {
+      _registrarCamaraDebug(centro);
+      return;
+    }
+
+    _temporizadorDebounceInversa?.cancel();
+    _secuenciaGps += 1;
+    _idOperacionUbicacion += 1;
+    _origenActual = _OrigenMovimientoUbicacion.manual;
+    _iniciarDiagnosticoDebug(
+      origen: _OrigenMovimientoUbicacion.manual,
+      coordenada: centro,
+    );
+    _registrarCamaraDebug(centro);
+
     setState(() {
-      _ciudad.text = nombreCiudad;
       _punto = centro;
-      _sugerencias = const [];
-      _errorBusqueda = null;
-      _avisoUbicacionActual = null;
+      _edicionManualActiva = false;
+      _solicitandoUbicacionActual = false;
+      _mostrarAviso(null);
+      _prepararEstadoIdentificandoDireccion();
     });
-    _actualizarMarcador(centro);
-    _moverCamaraA(centro, zoom: 14.0);
+
+    _programarGeocodificacionInversa(centro, _idOperacionUbicacion);
   }
 
-  Future<void> _buscarDirecciones() async {
-    final String consulta = _busquedaDireccion.text.trim();
-    if (consulta.isEmpty) {
+  void _programarGeocodificacionInversa(
+    _CoordenadaMapa coordenada,
+    int operacionId,
+  ) {
+    _temporizadorDebounceInversa?.cancel();
+    _temporizadorDebounceInversa = Timer(_debounceInversa, () {
+      if (!mounted || operacionId != _idOperacionUbicacion) return;
+      unawaited(_geocodificarInversa(coordenada, operacionId));
+    });
+  }
+
+  Future<void> _geocodificarInversa(
+    _CoordenadaMapa coordenada,
+    int operacionId,
+  ) async {
+    final secuencia = ++_secuenciaInversa;
+
+    if (kDebugMode &&
+        _diagnosticoActual != null &&
+        _diagnosticoActual!.operacionId == operacionId) {
+      _diagnosticoActual!
+        ..enviadoGeoapifyLat = coordenada.latitud
+        ..enviadoGeoapifyLng = coordenada.longitud;
+    }
+
+    if (mounted && !_geocodificandoInversa) {
+      setState(() => _geocodificandoInversa = true);
+    }
+
+    try {
+      final resultado = await _repoUbicaciones.inversa(
+        latitud: coordenada.latitud,
+        longitud: coordenada.longitud,
+      );
+
+      if (!mounted ||
+          secuencia != _secuenciaInversa ||
+          operacionId != _idOperacionUbicacion) {
+        return;
+      }
+
+      // La geocodificación inversa NUNCA modifica `_punto` ni mueve la cámara.
       setState(() {
-        _errorBusqueda =
-            'Escribe una dirección, barrio o referencia para buscar.';
+        _geocodificandoInversa = false;
+        if (resultado != null && !_edicionManualActiva) {
+          if (resultado.ciudad.isNotEmpty) {
+            _ciudadSeleccionada = resultado.ciudad;
+          }
+          final sectorDescriptivo = resultado.barrio.isNotEmpty
+              ? resultado.barrio
+              : (resultado.calle.isNotEmpty
+                    ? resultado.calle
+                    : resultado.sector);
+          if (sectorDescriptivo.isNotEmpty) {
+            _sectorSeleccionado = sectorDescriptivo;
+          }
+          if (resultado.direccion.isNotEmpty) {
+            _direccionSecundaria = resultado.direccion;
+          } else if (resultado.subtitulo.isNotEmpty) {
+            _direccionSecundaria = resultado.subtitulo;
+          }
+          // Solo en búsqueda explícita de establecimiento se conserva un nombre
+          // de POI como título principal; en GPS/arrastre se muestra sector/calle
+          // para no inducir que el usuario fue desplazado a un comercio/iglesia.
+          if (_origenActual == _OrigenMovimientoUbicacion.busqueda &&
+              _nombreLugarSeleccionado.isEmpty &&
+              resultado.nombre.isNotEmpty) {
+            _nombreLugarSeleccionado = resultado.nombre;
+          }
+        }
+      });
+    } catch (_) {
+      if (mounted &&
+          secuencia == _secuenciaInversa &&
+          operacionId == _idOperacionUbicacion) {
+        setState(() => _geocodificandoInversa = false);
+      }
+    }
+  }
+
+  void _alCambiarTextoBusqueda(String texto) {
+    final consulta = texto.trim();
+    _temporizadorDebounceBusqueda?.cancel();
+
+    if (consulta.isEmpty) {
+      _ultimaConsultaBuscada = '';
+      setState(() {
         _sugerencias = const [];
+        _buscandoDirecciones = false;
+        _mostrarAviso(null);
       });
       return;
     }
 
-    if (_estadoToken != _EstadoTokenMapbox.valido) {
+    final ciudadesLocales = _sugerenciasCiudadesLocales(consulta);
+    if (consulta.length < 3) {
       setState(() {
-        _errorBusqueda = 'Configura un token público (pk.) en .env.mapbox para usar la búsqueda de direcciones.';
-        _sugerencias = const [];
+        _sugerencias = ciudadesLocales;
+        _buscandoDirecciones = false;
+        _mostrarAviso(null);
       });
       return;
     }
+
+    if (consulta == _ultimaConsultaBuscada) return;
+
+    setState(() {
+      if (ciudadesLocales.isNotEmpty) {
+        _sugerencias = ciudadesLocales;
+      }
+      _mostrarAviso(null);
+    });
+
+    _temporizadorDebounceBusqueda = Timer(_debounceBusqueda, () {
+      if (!mounted) return;
+      unawaited(_buscarDirecciones(consulta, esEnter: false));
+    });
+  }
+
+  List<LugarSugerido> _sugerenciasCiudadesLocales(String consulta) {
+    final q = consulta.toLowerCase();
+    final lista = <LugarSugerido>[];
+    for (final entrada in _centrosCiudades.entries) {
+      if (entrada.key.toLowerCase().contains(q)) {
+        lista.add(
+          LugarSugerido(
+            id: 'ciudad_${entrada.key.toLowerCase()}',
+            nombre: entrada.key,
+            subtitulo: 'Ecuador',
+            ciudad: entrada.key,
+            sector: 'Centro',
+            direccion: '${entrada.key}, Ecuador',
+            tipo: 'ciudad',
+            latitud: entrada.value.latitud,
+            longitud: entrada.value.longitud,
+          ),
+        );
+      }
+    }
+    return lista;
+  }
+
+  Future<void> _buscarDirecciones(
+    String consultaCruda, {
+    required bool esEnter,
+  }) async {
+    _temporizadorDebounceBusqueda?.cancel();
+    final consulta = consultaCruda.trim();
+    if (consulta.isEmpty) return;
+
+    final locales = _sugerenciasCiudadesLocales(consulta);
+    if (!esEnter &&
+        consulta == _ultimaConsultaBuscada &&
+        _sugerencias.isNotEmpty) {
+      return;
+    }
+
+    _ultimaConsultaBuscada = consulta;
+    final secuencia = ++_secuenciaBusqueda;
 
     setState(() {
       _buscandoDirecciones = true;
-      _errorBusqueda = null;
+      _mostrarAviso(null);
     });
 
     try {
-      final Uri url = Uri.https(
-        'api.mapbox.com',
-        '/search/geocode/v6/forward',
-        {
-          'q': consulta,
-          'country': 'ec',
-          'language': 'es',
-          'limit': '5',
-          'proximity': '${_punto.longitud},${_punto.latitud}',
-          'access_token': _tokenPublico,
-        },
-      );
+      final resultados = esEnter
+          ? await _repoUbicaciones.buscar(
+              consulta: consulta,
+              ciudad: _ciudadSeleccionada,
+              latitud: _punto.latitud,
+              longitud: _punto.longitud,
+              limite: 5,
+            )
+          : await _repoUbicaciones.autocompletar(
+              consulta: consulta,
+              ciudad: _ciudadSeleccionada,
+              latitud: _punto.latitud,
+              longitud: _punto.longitud,
+              limite: 5,
+            );
 
-      final http.Response respuesta = await _clienteHttp
-          .get(url)
-          .timeout(const Duration(seconds: 10));
+      if (!mounted || secuencia != _secuenciaBusqueda) return;
 
-      if (!mounted) return;
-
-      if (respuesta.statusCode == 401 || respuesta.statusCode == 403) {
-        setState(() {
-          _buscandoDirecciones = false;
-          _sugerencias = const [];
-          _errorBusqueda = 'El token de Mapbox configurado no tiene permisos válidos para geocodificación.';
-        });
-        return;
-      }
-
-      if (respuesta.statusCode != 200) {
-        setState(() {
-          _buscandoDirecciones = false;
-          _sugerencias = const [];
-          _errorBusqueda = 'No se pudo buscar esa dirección en este momento. Intenta de nuevo.';
-        });
-        return;
-      }
-
-      final Object? decoded = jsonDecode(respuesta.body);
-      if (decoded is! Map<String, dynamic>) {
-        setState(() {
-          _buscandoDirecciones = false;
-          _sugerencias = const [];
-          _errorBusqueda = 'Respuesta inesperada al consultar direcciones.';
-        });
-        return;
-      }
-
-      final List<dynamic> features =
-          (decoded['features'] as List<dynamic>?) ?? const [];
-      final List<_ResultadoGeocodificacion> resultados = [];
-      for (final dynamic item in features) {
-        if (item is! Map<String, dynamic>) continue;
-        final _ResultadoGeocodificacion? parsed =
-            _parsearFeatureGeocodificacion(item);
-        if (parsed != null) {
-          resultados.add(parsed);
+      final combinados = resultados.isNotEmpty ? resultados : locales;
+      setState(() {
+        _buscandoDirecciones = false;
+        _sugerencias = combinados.take(5).toList();
+        if (combinados.isEmpty) {
+          _mostrarAviso('No encontramos este lugar.');
         }
-      }
-
-      setState(() {
-        _buscandoDirecciones = false;
-        _sugerencias = resultados;
-        _errorBusqueda = resultados.isEmpty
-            ? 'No encontramos coincidencias para "$consulta".'
-            : null;
       });
-    } on TimeoutException {
-      if (!mounted) return;
+    } on ErrorApiHelpi catch (error) {
+      if (!mounted || secuencia != _secuenciaBusqueda) return;
       setState(() {
         _buscandoDirecciones = false;
-        _errorBusqueda = 'La búsqueda tardó demasiado. Verifica tu conexión e inténtalo de nuevo.';
+        _sugerencias = locales;
+        if (locales.isEmpty) {
+          _mostrarAviso(
+            error.codigoEstado == 429
+                ? 'Espera un momento antes de volver a buscar.'
+                : 'No pudimos conectar. Inténtalo nuevamente.',
+            esError: true,
+          );
+        }
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || secuencia != _secuenciaBusqueda) return;
       setState(() {
         _buscandoDirecciones = false;
-        _errorBusqueda = 'No pudimos conectar con el servicio de búsqueda. Puedes elegir el punto directamente en el mapa.';
-      });
-    }
-  }
-
-  Future<void> _geocodificarInversa(_CoordenadaMapa coordenada) async {
-    if (_estadoToken != _EstadoTokenMapbox.valido) return;
-    try {
-      final Uri url = Uri.https(
-        'api.mapbox.com',
-        '/search/geocode/v6/reverse',
-        {
-          'longitude': coordenada.longitud.toStringAsFixed(6),
-          'latitude': coordenada.latitud.toStringAsFixed(6),
-          'country': 'ec',
-          'language': 'es',
-          'limit': '1',
-          'access_token': _tokenPublico,
-        },
-      );
-
-      final http.Response respuesta = await _clienteHttp
-          .get(url)
-          .timeout(const Duration(seconds: 8));
-      if (!mounted || respuesta.statusCode != 200) return;
-
-      final Object? decoded = jsonDecode(respuesta.body);
-      if (decoded is! Map<String, dynamic>) return;
-      final List<dynamic> features =
-          (decoded['features'] as List<dynamic>?) ?? const [];
-      if (features.isEmpty || features.first is! Map<String, dynamic>) return;
-
-      final _ResultadoGeocodificacion? resultado =
-          _parsearFeatureGeocodificacion(
-            features.first as Map<String, dynamic>,
+        _sugerencias = locales;
+        if (locales.isEmpty) {
+          _mostrarAviso(
+            'No pudimos conectar. Inténtalo nuevamente.',
+            esError: true,
           );
-      if (resultado == null) return;
-
-      setState(() {
-        if (resultado.ciudad.isNotEmpty) {
-          _ciudad.text = resultado.ciudad;
-        }
-        if (resultado.sector.isNotEmpty) {
-          _sector.text = resultado.sector;
         }
       });
-    } catch (_) {}
+    }
   }
 
-  _ResultadoGeocodificacion? _parsearFeatureGeocodificacion(
-    Map<String, dynamic> feature,
-  ) {
-    final Map<String, dynamic>? geometria =
-        feature['geometry'] as Map<String, dynamic>?;
-    final List<dynamic>? coords = geometria?['coordinates'] as List<dynamic>?;
-    if (coords == null || coords.length < 2) return null;
-    final num? lng = coords[0] as num?;
-    final num? lat = coords[1] as num?;
-    if (lat == null || lng == null) return null;
-
-    final Map<String, dynamic> props =
-        (feature['properties'] as Map<String, dynamic>?) ?? <String, dynamic>{};
-    final Map<String, dynamic>? contexto =
-        props['context'] as Map<String, dynamic>?;
-
-    String leerNombreContexto(String clave) {
-      final Object? entrada = contexto?[clave];
-      if (entrada is Map<String, dynamic>) {
-        final Object? nombre = entrada['name'];
-        if (nombre is String && nombre.trim().isNotEmpty) {
-          return nombre.trim();
-        }
-      }
-      return '';
-    }
-
-    final String titulo = ((props['name'] as String?) ?? '').trim();
-    final String fullAddress =
-        ((props['full_address'] as String?) ??
-                (props['place_formatted'] as String?) ??
-                '')
-            .trim();
-
-    String ciudadExtraida = leerNombreContexto('place');
-    if (ciudadExtraida.isEmpty) {
-      ciudadExtraida = leerNombreContexto('locality');
-    }
-    if (ciudadExtraida.isEmpty) {
-      ciudadExtraida = leerNombreContexto('district');
-    }
-    if (ciudadExtraida.isEmpty) {
-      ciudadExtraida = leerNombreContexto('region');
-    }
-
-    final String barrio = leerNombreContexto('neighborhood');
-    final String localidad = leerNombreContexto('locality');
-    String sectorExtraido = titulo;
-    if (sectorExtraido.isEmpty || sectorExtraido == ciudadExtraida) {
-      sectorExtraido = barrio.isNotEmpty ? barrio : localidad;
-    }
-    if (sectorExtraido.isEmpty && fullAddress.isNotEmpty) {
-      sectorExtraido = fullAddress;
-    }
-
-    return _ResultadoGeocodificacion(
-      titulo: titulo.isNotEmpty ? titulo : fullAddress,
-      subtitulo: fullAddress,
-      ciudad: ciudadExtraida,
-      sector: sectorExtraido,
-      coordenada: _CoordenadaMapa(
-        latitud: lat.toDouble(),
-        longitud: lng.toDouble(),
-      ),
-    );
-  }
-
-  void _aplicarResultadoBusqueda(_ResultadoGeocodificacion resultado) {
+  void _aplicarResultadoBusqueda(LugarSugerido resultado) {
     FocusScope.of(context).unfocus();
+    _temporizadorDebounceInversa?.cancel();
+    _secuenciaGps += 1;
+    _secuenciaInversa += 1;
+    _idOperacionUbicacion += 1;
+    _origenActual = _OrigenMovimientoUbicacion.busqueda;
+
+    final coord = _CoordenadaMapa(
+      latitud: resultado.latitud,
+      longitud: resultado.longitud,
+    );
+    _iniciarDiagnosticoDebug(
+      origen: _OrigenMovimientoUbicacion.busqueda,
+      coordenada: coord,
+    );
+
+    final yaTieneDatos =
+        resultado.ciudad.isNotEmpty && resultado.sector.isNotEmpty;
+
     setState(() {
-      _punto = resultado.coordenada;
-      if (resultado.ciudad.isNotEmpty) {
-        _ciudad.text = resultado.ciudad;
-      }
-      if (resultado.sector.isNotEmpty) {
-        _sector.text = resultado.sector;
-      }
-      _busquedaDireccion.text = resultado.titulo;
+      _punto = coord;
+      _edicionManualActiva = false;
+      _solicitandoUbicacionActual = false;
+      _geocodificandoInversa = !yaTieneDatos;
+      _nombreLugarSeleccionado =
+          resultado.tipo == 'ciudad' ? '' : resultado.nombre;
+      _ciudadSeleccionada = resultado.ciudad.isNotEmpty
+          ? resultado.ciudad
+          : _ciudadSeleccionada;
+      _sectorSeleccionado = resultado.sector;
+      _direccionSecundaria = resultado.subtitulo.isNotEmpty
+          ? resultado.subtitulo
+          : resultado.direccion;
+      _busquedaDireccion.text = resultado.nombre;
+      _ultimaConsultaBuscada = resultado.nombre;
       _sugerencias = const [];
-      _errorBusqueda = null;
-      _avisoUbicacionActual = null;
+      _mostrarAviso(null);
     });
-    _actualizarMarcador(resultado.coordenada);
-    _moverCamaraA(resultado.coordenada, zoom: 15.5);
+
+    _moverCamaraA(
+      coord,
+      origen: _OrigenMovimientoUbicacion.busqueda,
+      zoom: 15.8,
+    );
+    if (!yaTieneDatos) {
+      _programarGeocodificacionInversa(coord, _idOperacionUbicacion);
+    }
   }
 
   Future<void> _usarUbicacionActual() async {
-    if (_estadoToken != _EstadoTokenMapbox.valido) {
-      aviso(
-        context,
-        'Necesitas un token público de Mapbox para activar la ubicación en el mapa.',
-      );
-      return;
-    }
+    if (_solicitandoUbicacionActual) return;
+    final secuencia = ++_secuenciaGps;
 
-    final MapboxMap? mapa = _mapa;
-    if (mapa == null || !_estiloCargado) {
-      aviso(context, 'Espera un momento mientras termina de cargar el mapa.');
-      return;
-    }
-
-    _temporizadorUbicacion?.cancel();
     setState(() {
       _solicitandoUbicacionActual = true;
-      _esperandoUbicacionActual = true;
-      _puntoAntesDeUbicacion = _punto;
-      _avisoUbicacionActual = null;
+      _mostrarAviso(null);
     });
 
-    try {
-      await mapa.location.updateSettings(
-        LocationComponentSettings(
-          enabled: true,
-          pulsingEnabled: true,
-          showAccuracyRing: true,
-        ),
-      );
-    } catch (_) {
-      if (!mounted) return;
+    final resultado = await _servicioGps.obtenerUbicacionActual();
+    if (!mounted || secuencia != _secuenciaGps) return;
+
+    if (!resultado.exitoso) {
       setState(() {
         _solicitandoUbicacionActual = false;
-        _esperandoUbicacionActual = false;
-        _avisoUbicacionActual = 'No pudimos acceder al permiso de ubicación. Puedes seleccionar un punto manualmente tocando el mapa.';
+        if (resultado.puedeAbrirAjustesUbicacion) {
+          _mostrarAviso(
+            resultado.mensaje ?? 'Activa tu ubicación para continuar.',
+            esError: true,
+            etiquetaAccion: 'Ajustes',
+            accion: () => unawaited(_servicioGps.abrirAjustesUbicacion()),
+          );
+        } else if (resultado.puedeAbrirAjustesApp) {
+          _mostrarAviso(
+            resultado.mensaje ?? 'Permite el acceso a tu ubicación.',
+            esError: true,
+            etiquetaAccion: 'Ajustes',
+            accion: () => unawaited(_servicioGps.abrirAjustesApp()),
+          );
+        } else {
+          _mostrarAviso(
+            resultado.mensaje ?? 'No pudimos obtener tu ubicación.',
+            esError: true,
+          );
+        }
       });
       return;
     }
 
-    _temporizadorUbicacion = Timer(const Duration(seconds: 10), () {
-      if (!mounted || !_esperandoUbicacionActual) return;
-      setState(() {
-        _solicitandoUbicacionActual = false;
-        _esperandoUbicacionActual = false;
-        _avisoUbicacionActual = 'No se obtuvo tu ubicación a tiempo. Verifica los permisos del navegador o toca el mapa para elegir un punto.';
-      });
+    final nueva = _CoordenadaMapa(
+      latitud: resultado.latitud!,
+      longitud: resultado.longitud!,
+    );
+
+    _temporizadorDebounceInversa?.cancel();
+    _idOperacionUbicacion += 1;
+    _origenActual = _OrigenMovimientoUbicacion.gps;
+    _iniciarDiagnosticoDebug(
+      origen: _OrigenMovimientoUbicacion.gps,
+      coordenada: nueva,
+      precisionMetros: resultado.precisionMetros,
+      antiguedadMs: resultado.antiguedadMs,
+      esLecturaGps: true,
+    );
+
+    setState(() {
+      _solicitandoUbicacionActual = false;
+      _punto = nueva;
+      _edicionManualActiva = false;
+      _sugerencias = const [];
+      _prepararEstadoIdentificandoDireccion();
+      if (resultado.esAproximada) {
+        _mostrarAviso(
+          resultado.mensaje ??
+              'Ubicación aproximada. Ajusta el punto en el mapa.',
+        );
+      } else {
+        _mostrarAviso(null);
+      }
     });
 
-    _controladorViewport.moveTo(
-      FollowPuckViewportState(
-        zoom: 15.5,
-        bearing: const FollowPuckViewportStateBearingConstant(0),
-        pitch: 0,
-      ),
-      transition: FlyViewportTransition(
-        duration: const Duration(milliseconds: 600),
-      ),
-      completion: (bool completado) async {
-        if (!mounted || !_esperandoUbicacionActual) return;
-        if (!completado) {
-          _temporizadorUbicacion?.cancel();
-          setState(() {
-            _solicitandoUbicacionActual = false;
-            _esperandoUbicacionActual = false;
-            _avisoUbicacionActual = 'No se pudo centrar en tu ubicación actual. Permite el acceso a ubicación o elige el punto manualmente.';
-          });
-          return;
-        }
-        try {
-          final CameraState estado = await mapa.getCameraState();
-          if (!mounted || !_esperandoUbicacionActual) return;
-          _finalizarEsperaUbicacionActual(
-            _CoordenadaMapa(
-              latitud: estado.center.coordinates.lat.toDouble(),
-              longitud: estado.center.coordinates.lng.toDouble(),
-            ),
-          );
-        } catch (_) {}
-      },
+    _moverCamaraA(
+      nueva,
+      origen: _OrigenMovimientoUbicacion.gps,
+      zoom: 16.0,
     );
+    _programarGeocodificacionInversa(nueva, _idOperacionUbicacion);
+  }
+
+  Future<void> _abrirEditorManual() async {
+    final resultado =
+        await showModalBottomSheet<({String ciudad, String sector})>(
+          context: context,
+          isScrollControlled: true,
+          useSafeArea: true,
+          backgroundColor: ColoresApp.blanco,
+          shape: const RoundedRectangleBorder(
+            borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+          ),
+          builder: (_) => _HojaEdicionManualUbicacion(
+            ciudadInicial: _ciudadSeleccionada,
+            sectorInicial: _sectorSeleccionado,
+          ),
+        );
+
+    if (resultado != null && mounted) {
+      _temporizadorDebounceInversa?.cancel();
+      _secuenciaInversa += 1;
+      setState(() {
+        _ciudadSeleccionada = resultado.ciudad;
+        _sectorSeleccionado = resultado.sector;
+        _nombreLugarSeleccionado = '';
+        _edicionManualActiva = true;
+        _geocodificandoInversa = false;
+      });
+    }
   }
 
   void _confirmarUbicacion() {
-    if (_ciudad.text.trim().isEmpty || _sector.text.trim().isEmpty) {
+    if (_confirmando) return;
+    final ciudad = _ciudadSeleccionada.trim();
+    final sector = _sectorSeleccionado.trim();
+
+    if (ciudad.isEmpty || sector.isEmpty) {
       aviso(context, 'Ingresa ciudad y sector antes de confirmar.');
+      unawaited(_abrirEditorManual());
       return;
     }
 
+    if (kDebugMode && _diagnosticoActual != null) {
+      _diagnosticoActual!
+        ..confirmadoLat = _punto.latitud
+        ..confirmadoLng = _punto.longitud;
+      debugPrint(_diagnosticoActual!.resumenSeguro());
+    }
+
+    setState(() => _confirmando = true);
     Navigator.pop<Map<String, String>>(context, {
-      'ciudad': _ciudad.text.trim(),
-      'sector': _sector.text.trim(),
+      'ciudad': ciudad,
+      'sector': sector,
       'latitud': _punto.latitud.toString(),
       'longitud': _punto.longitud.toString(),
+      if (_direccionSecundaria.trim().isNotEmpty)
+        'direccion': _direccionSecundaria.trim(),
     });
+  }
+
+  String _normalizarComparacion(String s) {
+    return s
+        .toLowerCase()
+        .replaceAll('á', 'a')
+        .replaceAll('é', 'e')
+        .replaceAll('í', 'i')
+        .replaceAll('ó', 'o')
+        .replaceAll('ú', 'u')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+  }
+
+  String get _tituloUbicacionInferior {
+    if (_geocodificandoInversa) {
+      return 'Identificando dirección...';
+    }
+    if (_nombreLugarSeleccionado.trim().isNotEmpty) {
+      return _nombreLugarSeleccionado.trim();
+    }
+    final s = _sectorSeleccionado.trim();
+    final c = _ciudadSeleccionada.trim();
+    if (s.isNotEmpty &&
+        c.isNotEmpty &&
+        _normalizarComparacion(s) != _normalizarComparacion(c)) {
+      return '$s, $c';
+    }
+    if (c.isNotEmpty) return c;
+    if (s.isNotEmpty) return s;
+    return 'Ubicación seleccionada';
+  }
+
+  String get _subtituloUbicacionInferior {
+    if (_geocodificandoInversa) return '';
+
+    final tituloNorm = _normalizarComparacion(_tituloUbicacionInferior);
+    final candidatos = <String>[
+      _direccionSecundaria.trim(),
+      if (_ciudadSeleccionada.trim().isNotEmpty)
+        '${_ciudadSeleccionada.trim()}, Ecuador',
+    ];
+
+    for (final texto in candidatos) {
+      if (texto.isEmpty) continue;
+      final norm = _normalizarComparacion(texto);
+      if (norm != tituloNorm && !tituloNorm.contains(norm)) {
+        return texto;
+      }
+    }
+    return '';
+  }
+
+  IconData _iconoPorTipo(String tipo) {
+    return switch (tipo) {
+      'universidad' => Icons.school_outlined,
+      'hospital' => Icons.local_hospital_outlined,
+      'comercial' => Icons.storefront_outlined,
+      'parque' => Icons.park_outlined,
+      'terminal' => Icons.directions_bus_outlined,
+      'calle' => Icons.signpost_outlined,
+      _ => Icons.location_on_outlined,
+    };
   }
 
   @override
   Widget build(BuildContext context) {
-    final bool anchoAmplio = MediaQuery.sizeOf(context).width >= 760;
+    final subtitulo = _subtituloUbicacionInferior;
 
     return Scaffold(
-      backgroundColor: ColoresApp.grisClaro,
-      appBar: AppBar(
-        backgroundColor: ColoresApp.blanco,
-        surfaceTintColor: ColoresApp.blanco,
-        elevation: 0,
-        title: const Text(
-          'Cambiar ubicación',
-          style: TextStyle(
-            color: ColoresApp.azulMarino,
-            fontWeight: FontWeight.w700,
+      backgroundColor: ColoresApp.fondoGeneral,
+      resizeToAvoidBottomInset: false,
+      appBar: PreferredSize(
+        preferredSize: const Size.fromHeight(56),
+        child: DecoratedBox(
+          decoration: const BoxDecoration(
+            color: ColoresApp.blanco,
+            border: Border(bottom: BorderSide(color: ColoresApp.bordeSuave)),
           ),
-        ),
-        actions: const [
-          Padding(
-            padding: EdgeInsets.only(right: 16),
-            child: Center(child: LogoHelpi(tamano: 24)),
-          ),
-        ],
-      ),
-      body: FondoHelpi(
-        child: SafeArea(
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 960),
-              child: SingleChildScrollView(
-                padding: EdgeInsets.all(anchoAmplio ? 24 : 16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
+          child: SafeArea(
+            bottom: false,
+            child: SizedBox(
+              height: 56,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Row(
                   children: [
-                    _TarjetaSeccion(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'Ciudades principales y búsqueda',
-                            style: TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w700,
-                              color: ColoresApp.azulMarino,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          const Text(
-                            'Elige una ciudad, busca una dirección o toca el mapa para fijar el punto exacto.',
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: ColoresApp.grisOscuro,
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: _centrosCiudades.keys.map((
-                              String nombre,
-                            ) {
-                              final bool seleccionada =
-                                  _ciudad.text.trim().toLowerCase() ==
-                                  nombre.toLowerCase();
-                              return ChoiceChip(
-                                label: Text(nombre),
-                                selected: seleccionada,
-                                selectedColor: ColoresApp.verdeMenta,
-                                backgroundColor: ColoresApp.grisClaro,
-                                labelStyle: TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  color: seleccionada
-                                      ? ColoresApp.verdeAzulado
-                                      : ColoresApp.azulMarino,
-                                ),
-                                side: BorderSide(
-                                  color: seleccionada
-                                      ? ColoresApp.verdeAzulado
-                                      : const Color(0xFFD5E1E8),
-                                ),
-                                onSelected: (_) =>
-                                    _seleccionarCiudadPredefinida(nombre),
-                              );
-                            }).toList(),
-                          ),
-                          const SizedBox(height: 14),
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Expanded(
-                                child: TextField(
-                                  controller: _busquedaDireccion,
-                                  textInputAction: TextInputAction.search,
-                                  onSubmitted: (_) => _buscarDirecciones(),
-                                  decoration: const InputDecoration(
-                                    labelText: 'Buscar dirección o sector',
-                                    hintText:
-                                        'Ej. Av. Daniel León Borja, Riobamba',
-                                    prefixIcon: Icon(
-                                      Icons.search_rounded,
-                                      color: ColoresApp.verdeAzulado,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              SizedBox(
-                                height: 54,
-                                child: FilledButton(
-                                  onPressed: _buscandoDirecciones
-                                      ? null
-                                      : _buscarDirecciones,
-                                  style: FilledButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 18,
-                                    ),
-                                  ),
-                                  child: _buscandoDirecciones
-                                      ? const SizedBox(
-                                          width: 18,
-                                          height: 18,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                            color: ColoresApp.blanco,
-                                          ),
-                                        )
-                                      : const Text('Buscar'),
-                                ),
-                              ),
-                            ],
-                          ),
-                          if (_errorBusqueda != null) ...[
-                            const SizedBox(height: 10),
-                            Text(
-                              _errorBusqueda!,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                color: ColoresApp.coral,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ],
-                          if (_sugerencias.isNotEmpty) ...[
-                            const SizedBox(height: 10),
-                            Container(
-                              decoration: BoxDecoration(
-                                color: ColoresApp.grisClaro,
-                                borderRadius: BorderRadius.circular(14),
-                                border: Border.all(
-                                  color: const Color(0xFFD5E1E8),
-                                ),
-                              ),
-                              child: Column(
-                                children: _sugerencias.map((resultado) {
-                                  return ListTile(
-                                    dense: true,
-                                    leading: const Icon(
-                                      Icons.place_rounded,
-                                      color: ColoresApp.verdeAzulado,
-                                    ),
-                                    title: Text(
-                                      resultado.titulo,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w600,
-                                        color: ColoresApp.azulMarino,
-                                      ),
-                                    ),
-                                    subtitle: resultado.subtitulo.isNotEmpty
-                                        ? Text(
-                                            resultado.subtitulo,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                          )
-                                        : null,
-                                    onTap: () =>
-                                        _aplicarResultadoBusqueda(resultado),
-                                  );
-                                }).toList(),
-                              ),
-                            ),
-                          ],
-                        ],
+                    IconButton(
+                      key: const Key('boton_volver_elegir_ubicacion'),
+                      tooltip: 'Volver',
+                      onPressed: () => Navigator.pop(context),
+                      icon: const Icon(
+                        Icons.arrow_back_rounded,
+                        color: ColoresApp.azulMarino,
                       ),
                     ),
-                    const SizedBox(height: 14),
-                    _TarjetaSeccion(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            alignment: WrapAlignment.spaceBetween,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              OutlinedButton.icon(
-                                onPressed: _solicitandoUbicacionActual
-                                    ? null
-                                    : _usarUbicacionActual,
-                                icon: _solicitandoUbicacionActual
-                                    ? const SizedBox(
-                                        width: 16,
-                                        height: 16,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2,
-                                          color: ColoresApp.verdeAzulado,
-                                        ),
-                                      )
-                                    : const Icon(Icons.my_location_rounded),
-                                label: Text(
-                                  _solicitandoUbicacionActual
-                                      ? 'Ubicando...'
-                                      : 'Usar mi ubicación actual',
-                                ),
-                              ),
-                              FilterChip(
-                                selected: _ajustarAlCentro,
-                                selectedColor: ColoresApp.verdeMenta,
-                                checkmarkColor: ColoresApp.verdeAzulado,
-                                avatar: Icon(
-                                  Icons.center_focus_strong_rounded,
-                                  size: 18,
-                                  color: _ajustarAlCentro
-                                      ? ColoresApp.verdeAzulado
-                                      : ColoresApp.grisOscuro,
-                                ),
-                                label: const Text(
-                                  'Mover mapa para ajustar pin',
-                                ),
-                                onSelected: (bool activo) {
-                                  setState(() {
-                                    _ajustarAlCentro = activo;
-                                  });
-                                },
-                              ),
-                            ],
-                          ),
-                          if (_avisoUbicacionActual != null) ...[
-                            const SizedBox(height: 10),
-                            _BannerAviso(
-                              texto: _avisoUbicacionActual!,
-                              esError: true,
-                            ),
-                          ],
-                          const SizedBox(height: 12),
-                          SizedBox(
-                            height: anchoAmplio ? 380 : 310,
-                            width: double.infinity,
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(18),
-                              child: _construirAreaMapa(),
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 10,
-                            ),
-                            decoration: BoxDecoration(
-                              color: ColoresApp.verdeMenta,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Row(
-                              children: [
-                                const Icon(
-                                  Icons.gps_fixed_rounded,
-                                  size: 18,
-                                  color: ColoresApp.verdeAzulado,
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    'Latitud: ${_punto.latitud.toStringAsFixed(5)} · Longitud: ${_punto.longitud.toStringAsFixed(5)}',
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                      color: ColoresApp.azulMarino,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
+                    const SizedBox(width: 4),
+                    const Expanded(
+                      child: Text(
+                        'Elegir ubicación',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: ColoresApp.azulMarino,
+                          fontSize: 18,
+                          fontWeight: FontWeight.w800,
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 14),
-                    _TarjetaSeccion(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          if (anchoAmplio)
-                            Row(
-                              children: [
-                                Expanded(child: _campoCiudad()),
-                                const SizedBox(width: 12),
-                                Expanded(child: _campoSector()),
-                              ],
-                            )
-                          else ...[
-                            _campoCiudad(),
-                            const SizedBox(height: 12),
-                            _campoSector(),
-                          ],
-                          const SizedBox(height: 16),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: OutlinedButton(
-                                  onPressed: () => Navigator.pop(context),
-                                  style: OutlinedButton.styleFrom(
-                                    minimumSize: const Size(64, 52),
-                                  ),
-                                  child: const Text('Cancelar'),
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                flex: 2,
-                                child: FilledButton(
-                                  onPressed: _confirmarUbicacion,
-                                  child: const Text('Usar esta ubicación'),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
+                    Padding(
+                      padding: const EdgeInsets.only(right: 10),
+                      child: Image.asset(
+                        'assets/imagenes/portada.png',
+                        height: 28,
+                        fit: BoxFit.contain,
+                        semanticLabel: 'Helpi',
                       ),
                     ),
                   ],
@@ -1096,50 +1178,370 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
           ),
         ),
       ),
+      body: Column(
+        children: [
+          // ZONA 2: Mapa interactivo protagonista
+          Expanded(
+            child: Stack(
+              children: [
+                Positioned.fill(child: _construirMapaInteractivo()),
+
+                if (_estadoToken == EstadoTokenMapbox.valido &&
+                    _errorMapa == null)
+                  const Positioned.fill(
+                    child: IgnorePointer(
+                      child: Center(child: _MarcadorCentralHelpi()),
+                    ),
+                  ),
+
+                // Buscador flotante + sugerencias + aviso único discreto
+                Positioned(
+                  top: 12,
+                  left: 16,
+                  right: 16,
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 520),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _construirBuscadorFlotante(),
+                          if (_avisoMensaje != null) ...[
+                            const SizedBox(height: 6),
+                            _BannerFlotante(
+                              texto: _avisoMensaje!,
+                              esError: _avisoEsError,
+                              etiquetaAccion: _etiquetaAccionAviso,
+                              accion: _accionAviso,
+                            ),
+                          ],
+                          if (_sugerencias.isNotEmpty) ...[
+                            const SizedBox(height: 6),
+                            _construirListaSugerencias(),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+
+                // Botón flotante circular GPS
+                Positioned(
+                  right: 16,
+                  bottom: 16,
+                  child: Semantics(
+                    button: true,
+                    label: 'Mi ubicación',
+                    child: Tooltip(
+                      message: 'Mi ubicación',
+                      child: Material(
+                        color: ColoresApp.blanco,
+                        elevation: 4,
+                        shadowColor: const Color(0x26102847),
+                        shape: const CircleBorder(),
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          key: const Key('boton_gps_ubicacion_actual'),
+                          onTap: _solicitandoUbicacionActual
+                              ? null
+                              : _usarUbicacionActual,
+                          child: SizedBox(
+                            width: 48,
+                            height: 48,
+                            child: Center(
+                              child: _solicitandoUbicacionActual
+                                  ? const SizedBox(
+                                      width: 20,
+                                      height: 20,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2.2,
+                                        color: ColoresApp.turquesaPrincipal,
+                                      ),
+                                    )
+                                  : const Icon(
+                                      Icons.my_location_rounded,
+                                      color: ColoresApp.turquesaPrincipal,
+                                      size: 22,
+                                    ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          // ZONA 3: Tarjeta inferior fija de confirmación
+          _construirTarjetaConfirmacion(subtitulo),
+        ],
+      ),
     );
   }
 
-  Widget _campoCiudad() {
-    return TextField(
-      controller: _ciudad,
-      onChanged: (_) => setState(() {}),
-      decoration: const InputDecoration(
-        labelText: 'Ciudad',
-        prefixIcon: Icon(
-          Icons.location_city_rounded,
-          color: ColoresApp.verdeAzulado,
+  Widget _construirBuscadorFlotante() {
+    return Container(
+      decoration: BoxDecoration(
+        color: ColoresApp.blanco,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: ColoresApp.bordeSuave),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x1C102847),
+            blurRadius: 12,
+            offset: Offset(0, 4),
+          ),
+        ],
+      ),
+      child: TextField(
+        key: const Key('campo_busqueda_direccion'),
+        controller: _busquedaDireccion,
+        focusNode: _focoBusqueda,
+        textInputAction: TextInputAction.search,
+        onChanged: _alCambiarTextoBusqueda,
+        onSubmitted: (texto) => _buscarDirecciones(texto, esEnter: true),
+        style: const TextStyle(fontSize: 14.5, color: ColoresApp.textoPrincipal),
+        decoration: InputDecoration(
+          hintText: 'Buscar dirección',
+          hintStyle: const TextStyle(
+            fontSize: 14.5,
+            color: ColoresApp.textoSecundario,
+          ),
+          filled: true,
+          fillColor: Colors.transparent,
+          border: InputBorder.none,
+          enabledBorder: InputBorder.none,
+          focusedBorder: InputBorder.none,
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 8,
+            vertical: 14,
+          ),
+          prefixIcon: const Icon(
+            Icons.search_rounded,
+            color: ColoresApp.textoSecundario,
+            size: 22,
+          ),
+          suffixIcon: _buscandoDirecciones
+              ? const Padding(
+                  padding: EdgeInsets.all(13),
+                  child: SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: ColoresApp.turquesaPrincipal,
+                    ),
+                  ),
+                )
+              : (_busquedaDireccion.text.isNotEmpty
+                    ? IconButton(
+                        key: const Key('boton_limpiar_busqueda_direccion'),
+                        tooltip: 'Limpiar',
+                        onPressed: () {
+                          _busquedaDireccion.clear();
+                          _alCambiarTextoBusqueda('');
+                        },
+                        icon: const Icon(
+                          Icons.close_rounded,
+                          size: 20,
+                          color: ColoresApp.textoSecundario,
+                        ),
+                      )
+                    : null),
         ),
       ),
     );
   }
 
-  Widget _campoSector() {
-    return TextField(
-      controller: _sector,
-      decoration: const InputDecoration(
-        labelText: 'Sector o referencia',
-        prefixIcon: Icon(
-          Icons.signpost_rounded,
-          color: ColoresApp.verdeAzulado,
+  Widget _construirListaSugerencias() {
+    return Material(
+      key: const Key('lista_sugerencias_direccion'),
+      color: ColoresApp.blanco,
+      elevation: 4,
+      shadowColor: const Color(0x20102847),
+      borderRadius: BorderRadius.circular(14),
+      clipBehavior: Clip.antiAlias,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 260),
+        child: ListView.separated(
+          shrinkWrap: true,
+          padding: EdgeInsets.zero,
+          itemCount: _sugerencias.length,
+          separatorBuilder: (_, _) =>
+              const Divider(height: 1, color: ColoresApp.bordeSuave),
+          itemBuilder: (_, indice) {
+            final item = _sugerencias[indice];
+            return ListTile(
+              dense: true,
+              leading: Icon(
+                _iconoPorTipo(item.tipo),
+                color: ColoresApp.turquesaPrincipal,
+                size: 20,
+              ),
+              title: Text(
+                item.nombre,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: ColoresApp.azulMarino,
+                ),
+              ),
+              subtitle: item.subtitulo.isNotEmpty
+                  ? Text(
+                      item.subtitulo,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: ColoresApp.textoSecundario,
+                      ),
+                    )
+                  : null,
+              onTap: () => _aplicarResultadoBusqueda(item),
+            );
+          },
         ),
       ),
     );
   }
 
-  Widget _construirAreaMapa() {
-    if (_estadoToken == _EstadoTokenMapbox.ausente) {
+  Widget _construirTarjetaConfirmacion(String subtitulo) {
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        color: ColoresApp.blanco,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+        boxShadow: [
+          BoxShadow(
+            color: Color(0x14102847),
+            blurRadius: 14,
+            offset: Offset(0, -3),
+          ),
+        ],
+      ),
+      child: SafeArea(
+        top: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 560),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      const Icon(
+                        Icons.location_on_outlined,
+                        color: ColoresApp.turquesaPrincipal,
+                        size: 24,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _tituloUbicacionInferior,
+                              key: const Key('texto_ubicacion_principal'),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w800,
+                                color: ColoresApp.azulMarino,
+                                height: 1.2,
+                              ),
+                            ),
+                            if (subtitulo.isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                subtitulo,
+                                key: const Key('texto_ubicacion_secundaria'),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  color: ColoresApp.textoSecundario,
+                                  height: 1.25,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      IconButton(
+                        key: const Key('boton_editar_ubicacion_manual'),
+                        tooltip: 'Editar ciudad y sector',
+                        onPressed: _abrirEditorManual,
+                        icon: const Icon(
+                          Icons.edit_outlined,
+                          color: ColoresApp.turquesaPrincipal,
+                          size: 21,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  FilledButton(
+                    key: const Key('boton_confirmar_ubicacion'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: ColoresApp.turquesaPrincipal,
+                      foregroundColor: ColoresApp.blanco,
+                      minimumSize: const Size(double.infinity, 52),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      textStyle: const TextStyle(
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    onPressed: _confirmando ? null : _confirmarUbicacion,
+                    child: _confirmando
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.2,
+                              color: ColoresApp.blanco,
+                            ),
+                          )
+                        : const Text('Confirmar ubicación'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _construirMapaInteractivo() {
+    if (_estadoToken == EstadoTokenMapbox.ausente) {
       return const _EstadoMapaRespaldo(
         icono: Icons.map_outlined,
         titulo: 'Mapa interactivo pendiente de token público',
-        mensaje: 'Configura tu token público (pk.) en el archivo .env.mapbox con la variable MAPBOX_ACCESS_TOKEN para habilitar el mapa de Mapbox. Mientras tanto, puedes elegir Riobamba, Quito o Cuenca y confirmar tu ubicación.',
+        mensaje:
+            'Configura tu token público (pk.) en .env.mapbox. Mientras tanto puedes buscar Riobamba, Quito o Cuenca arriba y confirmar.',
       );
     }
 
-    if (_estadoToken == _EstadoTokenMapbox.privadoNoPermitido) {
+    if (_estadoToken == EstadoTokenMapbox.privadoNoPermitido) {
       return const _EstadoMapaRespaldo(
         icono: Icons.lock_outline_rounded,
         titulo: 'Token de Mapbox no válido para cliente',
-        mensaje: 'Por seguridad, no se permite usar tokens privados (sk.) en Flutter. Configura únicamente un token público (pk.) en MAPBOX_ACCESS_TOKEN dentro de .env.mapbox.',
+        mensaje:
+            'Por seguridad, no se permite usar tokens privados (sk.) en Flutter. Configura únicamente un token público (pk.) en .env.mapbox.',
         esError: true,
       );
     }
@@ -1158,87 +1560,165 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
       );
     }
 
+    if (_usarMapaPruebas) {
+      return Stack(
+        children: [
+          FlutterMap(
+            key: ValueKey('mapa_pruebas_$_intentoMapa'),
+            mapController: _controlMapaPruebas,
+            options: MapOptions(
+              initialCenter: _punto.toLatLng(),
+              initialZoom: 14.5,
+              minZoom: 4,
+              maxZoom: 18,
+              onTap: (_, punto) {
+                _seleccionarPorToque(
+                  _CoordenadaMapa(
+                    latitud: punto.latitude,
+                    longitud: punto.longitude,
+                  ),
+                );
+              },
+              onMapEvent: (evento) {
+                if (evento is MapEventMoveEnd) {
+                  final c = evento.camera.center;
+                  final esManual =
+                      evento.source != MapEventSource.mapController;
+                  _alEstabilizarCentro(
+                    _CoordenadaMapa(
+                      latitud: c.latitude,
+                      longitud: c.longitude,
+                    ),
+                    esManual: esManual,
+                  );
+                }
+              },
+            ),
+            children: [
+              TileLayer(
+                urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                userAgentPackageName: 'com.helpi.aplicacion_helpi',
+                tileProvider: widget.tileProviderMapa,
+              ),
+            ],
+          ),
+          const Positioned(
+            left: 10,
+            bottom: 8,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: Color(0xCCFFFFFF),
+                  borderRadius: BorderRadius.all(Radius.circular(6)),
+                ),
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  child: Text(
+                    '© Mapbox · © Geoapify · © OpenStreetMap',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                      color: ColoresApp.textoSecundario,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    if (_usarMapaGlWeb) {
+      return Stack(
+        children: [
+          MapaMapboxWeb(
+            key: ValueKey('mapa_gl_web_$_intentoMapa'),
+            tokenPublico: _tokenPublico,
+            styleUri: _estiloActual,
+            fallbackStyleUri: ConfiguracionMapbox.estiloRespaldo,
+            latitudInicial: _punto.latitud,
+            longitudInicial: _punto.longitud,
+            zoomInicial: 14.5,
+            controlador: _controlMapaGlWeb,
+            alCargarEstilo: (usoRespaldo) {
+              _temporizadorCargaMapa?.cancel();
+              if (!mounted) return;
+              setState(() {
+                _estiloCargado = true;
+                _cargandoMapa = false;
+                _errorMapa = null;
+                if (usoRespaldo) _usoRespaldoEstilo = true;
+              });
+            },
+            alUsarRespaldoEstilo: (mensaje) {
+              if (!mounted) return;
+              setState(() {
+                _usoRespaldoEstilo = true;
+                _mostrarAviso(mensaje);
+              });
+            },
+            alErrorFatal: (mensaje) {
+              _temporizadorCargaMapa?.cancel();
+              if (!mounted) return;
+              setState(() {
+                _cargandoMapa = false;
+                _errorMapa = mensaje;
+              });
+            },
+            alDetenerCamara: (lat, lng, _, esManual) {
+              _alEstabilizarCentro(
+                _CoordenadaMapa(latitud: lat, longitud: lng),
+                esManual: esManual,
+              );
+            },
+            alTocarMapa: (lat, lng) {
+              _seleccionarPorToque(
+                _CoordenadaMapa(latitud: lat, longitud: lng),
+              );
+            },
+          ),
+          if (_cargandoMapa)
+            const Positioned.fill(
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(color: Color(0xB8F6F8FA)),
+                  child: Center(
+                    child: CircularProgressIndicator(
+                      color: ColoresApp.turquesaPrincipal,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      );
+    }
+
     return Stack(
       children: [
         MapWidget(
-          key: ValueKey(_intentoMapa),
-          styleUri: MapboxStyles.MAPBOX_STREETS,
+          key: ValueKey('mapa_nativo_$_intentoMapa'),
+          styleUri: _estiloActual,
           viewport: CameraViewportState(
             center: _punto.toMapboxPoint(),
-            zoom: 14.0,
+            zoom: 14.5,
           ),
           viewportController: _controladorViewport,
           onMapCreated: _alCrearMapa,
           onStyleLoadedListener: _alCargarEstilo,
           onMapLoadedListener: _alCargarMapa,
           onMapLoadErrorListener: _alFallarCargaMapa,
-          onMapIdleListener: _alDetenerMapa,
+          onMapIdleListener: _alDetenerMapaNativo,
         ),
-        if (_ajustarAlCentro && _estiloCargado)
-          const IgnorePointer(
-            child: Center(
-              child: Icon(
-                Icons.add_location_alt_rounded,
-                size: 38,
-                color: ColoresApp.coral,
-              ),
-            ),
-          ),
         if (_cargandoMapa)
-          Positioned.fill(
-            child: Container(
-              color: ColoresApp.grisClaro.withValues(alpha: 0.85),
-              child: const Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    CircularProgressIndicator(color: ColoresApp.verdeAzulado),
-                    SizedBox(height: 12),
-                    Text(
-                      'Cargando mapa interactivo...',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        color: ColoresApp.azulMarino,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        if (_estiloCargado)
-          Positioned(
-            top: 10,
-            left: 10,
-            right: 10,
-            child: Align(
-              alignment: Alignment.topCenter,
-              child: IgnorePointer(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: ColoresApp.blanco.withValues(alpha: 0.92),
-                    borderRadius: BorderRadius.circular(20),
-                    boxShadow: const [
-                      BoxShadow(
-                        color: Color(0x14000000),
-                        blurRadius: 8,
-                        offset: Offset(0, 2),
-                      ),
-                    ],
-                  ),
-                  child: Text(
-                    _ajustarAlCentro
-                        ? 'Mueve el mapa para ajustar el punto'
-                        : 'Toca cualquier punto del mapa para mover el pin',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: ColoresApp.azulMarino,
-                    ),
+          const Positioned.fill(
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(color: Color(0xB8F6F8FA)),
+                child: Center(
+                  child: CircularProgressIndicator(
+                    color: ColoresApp.turquesaPrincipal,
                   ),
                 ),
               ),
@@ -1249,62 +1729,272 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
   }
 }
 
-class _TarjetaSeccion extends StatelessWidget {
-  const _TarjetaSeccion({required this.child});
+class _HojaEdicionManualUbicacion extends StatefulWidget {
+  const _HojaEdicionManualUbicacion({
+    required this.ciudadInicial,
+    required this.sectorInicial,
+  });
 
-  final Widget child;
+  final String ciudadInicial;
+  final String sectorInicial;
+
+  @override
+  State<_HojaEdicionManualUbicacion> createState() =>
+      _EstadoHojaEdicionManualUbicacion();
+}
+
+class _EstadoHojaEdicionManualUbicacion
+    extends State<_HojaEdicionManualUbicacion> {
+  late final TextEditingController _ctrlCiudad;
+  late final TextEditingController _ctrlSector;
+  String? _errorLocal;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrlCiudad = TextEditingController(text: widget.ciudadInicial);
+    _ctrlSector = TextEditingController(text: widget.sectorInicial);
+  }
+
+  @override
+  void dispose() {
+    _ctrlCiudad.dispose();
+    _ctrlSector.dispose();
+    super.dispose();
+  }
+
+  void _guardar() {
+    final ciudad = _ctrlCiudad.text.trim();
+    final sector = _ctrlSector.text.trim();
+    if (ciudad.isEmpty || sector.isEmpty) {
+      setState(() {
+        _errorLocal = 'Ingresa ciudad y sector para continuar.';
+      });
+      return;
+    }
+    Navigator.of(context).pop((ciudad: ciudad, sector: sector));
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        color: ColoresApp.blanco,
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: const Color(0xFFE4EBF0)),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x0B15324F),
-            blurRadius: 18,
-            offset: Offset(0, 6),
-          ),
-        ],
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        20,
+        12,
+        20,
+        MediaQuery.viewInsetsOf(context).bottom + 20,
       ),
-      child: child,
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: ColoresApp.bordeSuave,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            const Text(
+              'Editar ciudad y sector',
+              style: TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w800,
+                color: ColoresApp.azulMarino,
+              ),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Ajusta la referencia sin cambiar el punto elegido en el mapa.',
+              style: TextStyle(
+                fontSize: 13,
+                color: ColoresApp.textoSecundario,
+              ),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              key: const Key('campo_editar_ciudad_manual'),
+              controller: _ctrlCiudad,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(
+                labelText: 'Ciudad',
+                prefixIcon: Icon(
+                  Icons.location_city_rounded,
+                  color: ColoresApp.turquesaPrincipal,
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('campo_editar_sector_manual'),
+              controller: _ctrlSector,
+              textCapitalization: TextCapitalization.sentences,
+              decoration: const InputDecoration(
+                labelText: 'Sector o referencia',
+                prefixIcon: Icon(
+                  Icons.signpost_rounded,
+                  color: ColoresApp.turquesaPrincipal,
+                ),
+              ),
+            ),
+            if (_errorLocal != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _errorLocal!,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  color: ColoresApp.coral,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+            const SizedBox(height: 16),
+            FilledButton(
+              key: const Key('boton_guardar_edicion_manual'),
+              style: FilledButton.styleFrom(
+                backgroundColor: ColoresApp.turquesaPrincipal,
+                foregroundColor: ColoresApp.blanco,
+                minimumSize: const Size(double.infinity, 48),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+              ),
+              onPressed: _guardar,
+              child: const Text(
+                'Guardar',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
 
-class _BannerAviso extends StatelessWidget {
-  const _BannerAviso({required this.texto, this.esError = false});
-
-  final String texto;
-  final bool esError;
+class _MarcadorCentralHelpi extends StatelessWidget {
+  const _MarcadorCentralHelpi();
 
   @override
   Widget build(BuildContext context) {
-    final Color borde = esError
-        ? ColoresApp.coral.withValues(alpha: 0.45)
-        : ColoresApp.verdeAzulado.withValues(alpha: 0.35);
-    final Color fondo = esError
-        ? ColoresApp.coral.withValues(alpha: 0.1)
-        : ColoresApp.verdeMenta;
-
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: fondo,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: borde),
+    return SizedBox(
+      key: const Key('marcador_central_ubicacion'),
+      width: 56,
+      height: 88,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: ColoresApp.turquesaPrincipal.withValues(alpha: 0.18),
+              shape: BoxShape.circle,
+            ),
+          ),
+          Transform.translate(
+            offset: const Offset(0, -20),
+            child: const Icon(
+              Icons.location_on_rounded,
+              size: 46,
+              color: ColoresApp.turquesaPrincipal,
+              shadows: [
+                Shadow(
+                  color: Color(0x33102847),
+                  blurRadius: 8,
+                  offset: Offset(0, 3),
+                ),
+              ],
+            ),
+          ),
+          Transform.translate(
+            offset: const Offset(0, -25),
+            child: Container(
+              width: 11,
+              height: 11,
+              decoration: const BoxDecoration(
+                color: ColoresApp.blanco,
+                shape: BoxShape.circle,
+              ),
+            ),
+          ),
+        ],
       ),
-      child: Text(
-        texto,
-        style: TextStyle(
-          fontSize: 13,
-          color: esError ? ColoresApp.azulMarino : ColoresApp.verdeAzulado,
-          fontWeight: FontWeight.w500,
+    );
+  }
+}
+
+class _BannerFlotante extends StatelessWidget {
+  const _BannerFlotante({
+    required this.texto,
+    this.esError = false,
+    this.etiquetaAccion,
+    this.accion,
+  });
+
+  final String texto;
+  final bool esError;
+  final String? etiquetaAccion;
+  final VoidCallback? accion;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: ColoresApp.blanco.withValues(alpha: 0.96),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: esError
+              ? ColoresApp.coral.withValues(alpha: 0.55)
+              : ColoresApp.bordeSuave,
         ),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x14102847),
+            blurRadius: 8,
+            offset: Offset(0, 2),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              texto,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: esError
+                    ? ColoresApp.azulMarino
+                    : ColoresApp.textoSecundario,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          if (etiquetaAccion != null && accion != null)
+            TextButton(
+              key: const Key('boton_accion_aviso_gps'),
+              style: TextButton.styleFrom(
+                foregroundColor: ColoresApp.turquesaPrincipal,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                minimumSize: const Size(0, 32),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              onPressed: accion,
+              child: Text(
+                etiquetaAccion!,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -1329,16 +2019,8 @@ class _EstadoMapaRespaldo extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(24),
-      decoration: BoxDecoration(
-        color: ColoresApp.grisClaro,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: esError
-              ? ColoresApp.coral.withValues(alpha: 0.45)
-              : const Color(0xFFD5E1E8),
-        ),
-      ),
+      color: ColoresApp.fondoGeneral,
+      padding: const EdgeInsets.fromLTRB(24, 80, 24, 24),
       child: Center(
         child: SingleChildScrollView(
           child: Column(
@@ -1347,7 +2029,9 @@ class _EstadoMapaRespaldo extends StatelessWidget {
               Icon(
                 icono,
                 size: 40,
-                color: esError ? ColoresApp.coral : ColoresApp.verdeAzulado,
+                color: esError
+                    ? ColoresApp.coral
+                    : ColoresApp.turquesaPrincipal,
               ),
               const SizedBox(height: 10),
               Text(
@@ -1365,7 +2049,7 @@ class _EstadoMapaRespaldo extends StatelessWidget {
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   fontSize: 13,
-                  color: ColoresApp.grisOscuro,
+                  color: ColoresApp.textoSecundario,
                 ),
               ),
               if (accion != null) ...[const SizedBox(height: 14), accion!],

@@ -8,6 +8,7 @@ import '../../../nucleo/tema/colores_app.dart';
 import '../../registro/datos/repositorio_perfil.dart';
 import '../../terminos/presentacion/pantalla_terminos.dart';
 import '../datos/repositorio_solicitudes.dart';
+import 'componentes/panel_calificacion_mutua.dart';
 import 'pantalla_detalle_servicio.dart';
 import '../../../nucleo/servicios/catalogo_categorias.dart';
 
@@ -16,19 +17,22 @@ class VistaMisServicios extends StatefulWidget {
     super.key,
     required this.esPrestador,
     this.alActualizarPerfil,
+    this.repositorio,
   });
 
   final bool esPrestador;
   final ValueChanged<Map<String, dynamic>>? alActualizarPerfil;
+  final RepositorioSolicitudes? repositorio;
 
   @override
   State<VistaMisServicios> createState() => _EstadoVistaMisServicios();
 }
 
 class _EstadoVistaMisServicios extends State<VistaMisServicios> {
-  final _repositorio = RepositorioSolicitudes();
+  late final RepositorioSolicitudes _repositorio;
   final _busqueda = TextEditingController();
   final List<Map<String, dynamic>> _servicios = [];
+  bool _panelCalificacionAbierto = false;
 
   Timer? _temporizadorBusqueda;
 
@@ -64,6 +68,7 @@ class _EstadoVistaMisServicios extends State<VistaMisServicios> {
   @override
   void initState() {
     super.initState();
+    _repositorio = widget.repositorio ?? RepositorioSolicitudes();
     _modoPrestador = widget.esPrestador;
     _cargar();
   }
@@ -242,6 +247,123 @@ class _EstadoVistaMisServicios extends State<VistaMisServicios> {
           fontWeight: FontWeight.w700,
           color: texto,
         ),
+      ),
+    );
+  }
+
+  Future<void> _calificarDesdeHistorial(Map<String, dynamic> servicio) async {
+    if (_panelCalificacionAbierto || _cargando) return;
+
+    final id = servicio['id']?.toString().trim() ?? '';
+    if (id.isEmpty) return;
+
+    final calificandoAPrestador = !_modoPrestador;
+    final destinoUid = calificandoAPrestador
+        ? servicio['prestadorUid']?.toString().trim()
+        : servicio['solicitanteUid']?.toString().trim();
+
+    if (destinoUid == null || destinoUid.isEmpty) return;
+
+    _panelCalificacionAbierto = true;
+    Map<String, dynamic>? resultado;
+    try {
+      final perfilContraparte = await _repositorio.obtenerPerfilPublico(
+        destinoUid,
+        rol: calificandoAPrestador ? 'prestador' : 'solicitante',
+      );
+      if (!mounted) return;
+
+      resultado = await mostrarPanelCalificacionMutua(
+        context: context,
+        calificandoAPrestador: calificandoAPrestador,
+        nombreContraparte:
+            (perfilContraparte?['nombre'] ??
+                    (calificandoAPrestador ? 'Prestador' : 'Solicitante'))
+                .toString(),
+        tituloServicio: (servicio['titulo'] ?? '').toString(),
+        fotoBase64: perfilContraparte?['fotoBase64'],
+        fotoUrl: perfilContraparte?['fotoUrl'],
+        alEnviar: (estrellas, comentario) => _repositorio.calificar(
+          id,
+          estrellas: estrellas,
+          comentario: comentario,
+        ),
+      );
+    } finally {
+      _panelCalificacionAbierto = false;
+    }
+
+    if (!mounted || resultado == null) return;
+
+    aviso(context, '¡Gracias por compartir tu experiencia!');
+    await _cargar();
+  }
+
+  Widget _seccionCalificacionTarjeta(Map<String, dynamic> servicio) {
+    final yaCalifico = _modoPrestador
+        ? servicio['calificadaPorPrestador'] == true
+        : servicio['calificadaPorSolicitante'] == true;
+    final calRaw = _modoPrestador
+        ? servicio['calificacionPrestador']
+        : servicio['calificacionSolicitante'];
+    final tieneContraparte = _modoPrestador
+        ? (servicio['solicitanteUid']?.toString().trim().isNotEmpty ?? false)
+        : (servicio['prestadorUid']?.toString().trim().isNotEmpty ?? false);
+
+    if (yaCalifico && calRaw is Map) {
+      final estrellas = (calRaw['estrellas'] as num?)?.toInt() ?? 5;
+      return InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => _abrirDetalle(servicio),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          decoration: BoxDecoration(
+            color: ColoresApp.grisClaro,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: ColoresApp.bordeSuave),
+          ),
+          child: Row(
+            children: [
+              const Text(
+                'Tu calificación',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: ColoresApp.azulTitulo,
+                ),
+              ),
+              const Spacer(),
+              ...List.generate(5, (i) {
+                final activa = i < estrellas;
+                return Icon(
+                  activa ? Icons.star_rounded : Icons.star_border_rounded,
+                  size: 16,
+                  color: activa
+                      ? const Color(0xFFF59E0B)
+                      : const Color(0xFFCBD5E1),
+                );
+              }),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (!tieneContraparte) return const SizedBox.shrink();
+
+    return FilledButton.tonalIcon(
+      key: Key('boton_calificar_historial_${servicio['id']}'),
+      style: FilledButton.styleFrom(
+        backgroundColor: ColoresApp.verdeMenta,
+        foregroundColor: ColoresApp.azulTitulo,
+        minimumSize: const Size(double.infinity, 44),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
+      onPressed: _cargando ? null : () => _calificarDesdeHistorial(servicio),
+      icon: const Icon(Icons.star_rounded, color: Color(0xFFF59E0B), size: 20),
+      label: Text(
+        _modoPrestador ? 'Calificar al solicitante' : 'Calificar al prestador',
+        style: const TextStyle(fontWeight: FontWeight.w700),
       ),
     );
   }
@@ -684,7 +806,11 @@ class _EstadoVistaMisServicios extends State<VistaMisServicios> {
                   ),
                 ),
               ],
-              const SizedBox(height: 16),
+              if (estado == 'Completada') ...[
+                const SizedBox(height: 12),
+                _seccionCalificacionTarjeta(servicio),
+              ],
+              const SizedBox(height: 12),
               OutlinedButton.icon(
                 onPressed: _cargando ? null : () => _abrirDetalle(servicio),
                 icon: const Icon(Icons.arrow_forward_rounded, size: 18),
@@ -747,7 +873,7 @@ class _EstadoVistaMisServicios extends State<VistaMisServicios> {
               style: const TextStyle(color: ColoresApp.grisOscuro),
             ),
             if (conFiltros) ...[
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
               OutlinedButton.icon(
                 onPressed: _limpiarFiltros,
                 icon: const Icon(Icons.filter_alt_off_outlined, size: 18),

@@ -9,7 +9,8 @@ import '../../../nucleo/servicios/cliente_api.dart';
 class RepositorioBilletera {
   final _api = ClienteApi();
 
-  Future<Map<String, dynamic>> obtener() => _api.enviar('GET', '/billetera');
+  Future<Map<String, dynamic>> obtener({bool silenciosa = false}) =>
+      _api.enviar('GET', '/billetera', silenciosa: silenciosa);
 
   /// Prepara el pago y devuelve la dirección del formulario de pago.
   Future<String> crearRecarga(int montoCentavos) async {

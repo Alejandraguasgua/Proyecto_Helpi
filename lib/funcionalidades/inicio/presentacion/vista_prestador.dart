@@ -1,40 +1,108 @@
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:flutter_map/flutter_map.dart';
 
 import '../../../nucleo/componentes/componentes_helpi.dart';
+import '../../../nucleo/servicios/catalogo_categorias.dart';
 import '../../../nucleo/servicios/cliente_api.dart';
 import '../../../nucleo/servicios/rutas_mapa.dart';
 import '../../../nucleo/tema/colores_app.dart';
 import '../../billetera/datos/repositorio_billetera.dart';
 import '../../billetera/presentacion/pantalla_billetera.dart';
+import '../../notificaciones/datos/repositorio_notificaciones.dart';
+import '../../registro/datos/repositorio_perfil.dart';
 import '../../solicitudes/datos/repositorio_solicitudes.dart';
+import '../datos/preferencias_prestador.dart';
+import 'componentes/banner_bienvenida_helpi.dart';
+import 'componentes/buscador_solicitudes.dart';
+import 'componentes/hoja_detalle_solicitud_disponible.dart';
+import 'componentes/mapa_solicitudes_prestador.dart';
+import 'componentes/panel_filtros_prestador.dart';
+import 'componentes/tarjeta_solicitud_disponible.dart';
 import 'pantalla_elegir_ubicacion.dart';
-import '../../../nucleo/servicios/catalogo_categorias.dart';
+import 'pantalla_perfil_prestador.dart';
 
 class VistaPrestador extends StatefulWidget {
   const VistaPrestador({
     super.key,
     required this.nombre,
+    this.uid,
     this.ciudad = 'Riobamba',
     this.sector = '',
     this.latitud,
     this.longitud,
+    this.disponibleParaTrabajar = true,
+    this.alCambiarDisponibilidad,
+    this.alCambiarUbicacion,
+    this.repositorioSolicitudes,
+    this.repositorioPerfil,
+    this.repositorioNotificaciones,
+    this.preferencias,
+    this.tileProviderMapa,
+    this.forzarErrorMapa = false,
   });
 
   final String nombre;
+  final String? uid;
   final String ciudad;
   final String sector;
   final double? latitud;
   final double? longitud;
+  final bool disponibleParaTrabajar;
+  final ValueChanged<bool>? alCambiarDisponibilidad;
+
+  /// Callback centralizado de selección de ubicación (provisto por PantallaInicio).
+  final Future<void> Function()? alCambiarUbicacion;
+
+  final RepositorioSolicitudes? repositorioSolicitudes;
+  final RepositorioPerfil? repositorioPerfil;
+  final RepositorioNotificaciones? repositorioNotificaciones;
+  final PreferenciasPrestador? preferencias;
+  final TileProvider? tileProviderMapa;
+  final bool forzarErrorMapa;
 
   @override
   State<VistaPrestador> createState() => _EstadoVistaPrestador();
 }
 
 class _EstadoVistaPrestador extends State<VistaPrestador> {
-  final _repositorio = RepositorioSolicitudes();
-  final _api = ClienteApi();
+  static const double _anchoMaximoContenido = 960;
+
+  static const List<OpcionOrdenPrestador> _opcionesOrden =
+      <OpcionOrdenPrestador>[
+        OpcionOrdenPrestador(
+          clave: 'recientes',
+          etiqueta: 'Más recientes',
+          icono: Icons.schedule_rounded,
+        ),
+        OpcionOrdenPrestador(
+          clave: 'cercanas',
+          etiqueta: 'Más cercanas',
+          icono: Icons.near_me_outlined,
+          requierePunto: true,
+        ),
+        OpcionOrdenPrestador(
+          clave: 'mayor_monto',
+          etiqueta: 'Mayor monto',
+          icono: Icons.trending_up_rounded,
+        ),
+        OpcionOrdenPrestador(
+          clave: 'menor_monto',
+          etiqueta: 'Menor monto',
+          icono: Icons.trending_down_rounded,
+        ),
+        OpcionOrdenPrestador(
+          clave: 'fecha_servicio',
+          etiqueta: 'Fecha de servicio más próxima',
+          icono: Icons.event_outlined,
+        ),
+      ];
+
+  late final RepositorioSolicitudes _repositorio;
+  late final RepositorioPerfil _repositorioPerfil;
+  late final RepositorioNotificaciones _repositorioNotificaciones;
+  late final PreferenciasPrestador _preferencias;
   final _busqueda = TextEditingController();
 
   final List<Map<String, dynamic>> _solicitudes = [];
@@ -42,13 +110,23 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
   static List<String> get _categorias => CatalogoCategorias.conTodas;
 
   String _categoria = 'Todas';
-  String _orden = 'Recientes';
-  int _radio = 5;
+  String _orden = 'recientes';
+  String _busquedaAplicada = '';
+  int _radio = PreferenciasPrestador.radioPorDefecto;
+  bool? _avisosCercanosHabilitados;
+  String? _ultimaFirmaSyncAvisos;
+  int _secuenciaSyncAvisos = 0;
+
+  bool get _sincronizacionHabilitada =>
+      widget.repositorioNotificaciones != null || Firebase.apps.isNotEmpty;
 
   late String _ciudad;
   late String _sector;
   double? _latitud;
   double? _longitud;
+
+  late bool _disponibleParaTrabajar;
+  bool _guardandoDisponibilidad = false;
 
   String? _cursor;
   String? _error;
@@ -62,11 +140,236 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
 
   bool get _tienePunto => _latitud != null && _longitud != null;
 
+  String? get _uidEfectivo {
+    final uidWidget = widget.uid?.trim();
+    if (uidWidget != null && uidWidget.isNotEmpty) {
+      return uidWidget;
+    }
+    if (Firebase.apps.isNotEmpty) {
+      return FirebaseAuth.instance.currentUser?.uid;
+    }
+    return null;
+  }
+
+  /// Cantidad de filtros personalizados activos en el panel de filtros.
+  int get _cantidadFiltrosPanelActivos {
+    var total = 0;
+    if (_categoria != 'Todas') total += 1;
+    if (_orden != 'recientes') total += 1;
+    if (_tienePunto && _radio != PreferenciasPrestador.radioPorDefecto) {
+      total += 1;
+    }
+    return total;
+  }
+
+  bool get _tieneFiltrosActivos =>
+      _cantidadFiltrosPanelActivos > 0 ||
+      _busquedaAplicada.isNotEmpty ||
+      _busqueda.text.trim().isNotEmpty;
+
+  String get _etiquetaOrdenActual {
+    for (final opcion in _opcionesOrden) {
+      if (opcion.clave == _orden) return opcion.etiqueta;
+    }
+    return 'Más recientes';
+  }
+
   @override
   void initState() {
     super.initState();
+    _repositorio = widget.repositorioSolicitudes ?? RepositorioSolicitudes();
+    _repositorioPerfil = widget.repositorioPerfil ?? RepositorioPerfil();
+    _repositorioNotificaciones =
+        widget.repositorioNotificaciones ?? RepositorioNotificaciones();
+    _preferencias = widget.preferencias ?? PreferenciasPrestador();
+    _disponibleParaTrabajar = widget.disponibleParaTrabajar;
     _copiarUbicacion();
-    _cargar();
+    _inicializarYCargar();
+  }
+
+  Future<void> _inicializarYCargar() async {
+    final uid = _uidEfectivo;
+    final radioGuardado = await _preferencias.leerRadio(uid);
+    final avisosLocales = await _preferencias.leerAvisosCercanosHabilitados(uid);
+    if (!mounted || uid != _uidEfectivo) return;
+    setState(() {
+      _radio = radioGuardado;
+      _avisosCercanosHabilitados = avisosLocales;
+      if (!_tienePunto && _orden == 'cercanas') {
+        _orden = 'recientes';
+      }
+    });
+
+    if (_sincronizacionHabilitada && uid != null) {
+      await _restaurarOReintentarSyncAvisos(uid);
+    }
+
+    if (!mounted) return;
+    await _cargar();
+  }
+
+  Future<void> _restaurarOReintentarSyncAvisos(String uid) async {
+    final pendiente = await _preferencias.leerSincronizacionPendiente(uid);
+    if (!mounted || uid != _uidEfectivo) return;
+
+    if (pendiente != null) {
+      await _sincronizarAvisosCercanos(
+        habilitadas: pendiente['habilitadas'] == true,
+        latitud: (pendiente['latitud'] as num?)?.toDouble(),
+        longitud: (pendiente['longitud'] as num?)?.toDouble(),
+        radioKm: (pendiente['radioKm'] as num?)?.toInt() ?? _radio,
+        silenciosa: true,
+      );
+      return;
+    }
+
+    if (_avisosCercanosHabilitados == null) {
+      try {
+        final remotas = await _repositorioNotificaciones
+            .obtenerPreferenciasCercanas(silenciosa: true);
+        if (!mounted || uid != _uidEfectivo || remotas == null) return;
+        final hab = remotas['habilitadas'] == true;
+        final radioRemoto = (remotas['radioKm'] as num?)?.toInt();
+        if (hab || remotas['ultimaActualizacion'] != null) {
+          await _preferencias.guardarAvisosCercanosHabilitados(uid, hab);
+          if (radioRemoto != null &&
+              PreferenciasPrestador.radiosDisponibles.contains(radioRemoto)) {
+            await _preferencias.guardarRadio(uid, radioRemoto);
+          }
+          if (!mounted || uid != _uidEfectivo) return;
+          setState(() {
+            _avisosCercanosHabilitados = hab;
+            if (radioRemoto != null &&
+                PreferenciasPrestador.radiosDisponibles.contains(radioRemoto)) {
+              _radio = radioRemoto;
+            }
+          });
+        }
+      } catch (_) {
+        // Sin conexión: se conservan las preferencias locales.
+      }
+    }
+  }
+
+  Future<bool?> _pedirConfirmacionPrimeraSincronizacion() {
+    return showDialog<bool>(
+      context: context,
+      builder: (dialogo) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text(
+          'Activar avisos de trabajos cercanos',
+          style: TextStyle(
+            color: ColoresApp.azulTitulo,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        content: Text(
+          'Usaremos tu ubicación seleccionada y tu radio de búsqueda ($_radio km) '
+          'para avisarte cuando se publiquen solicitudes cerca de ti. '
+          'Tus coordenadas se mantienen privadas y puedes desactivar los avisos en cualquier momento.',
+        ),
+        actions: [
+          TextButton(
+            key: const Key('boton_ahora_no_avisos_cercanos'),
+            onPressed: () => Navigator.of(dialogo).pop(false),
+            child: const Text('Ahora no'),
+          ),
+          FilledButton(
+            key: const Key('boton_activar_avisos_cercanos'),
+            style: FilledButton.styleFrom(
+              backgroundColor: ColoresApp.verdeAzulado,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(dialogo).pop(true),
+            child: const Text('Activar avisos'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _sincronizarAvisosTrasCambioUbicacion() async {
+    if (!_sincronizacionHabilitada || !_tienePunto) return;
+    final uid = _uidEfectivo;
+    if (uid == null || uid.isEmpty) return;
+
+    if (_avisosCercanosHabilitados == null) {
+      final acepto = await _pedirConfirmacionPrimeraSincronizacion();
+      if (!mounted || uid != _uidEfectivo || acepto == null) return;
+      await _preferencias.guardarAvisosCercanosHabilitados(uid, acepto);
+      setState(() => _avisosCercanosHabilitados = acepto);
+      if (acepto) {
+        await _sincronizarAvisosCercanos(
+          habilitadas: true,
+          latitud: _latitud,
+          longitud: _longitud,
+          radioKm: _radio,
+        );
+      } else {
+        await _sincronizarAvisosCercanos(
+          habilitadas: false,
+          radioKm: _radio,
+          silenciosa: true,
+        );
+      }
+      return;
+    }
+
+    if (_avisosCercanosHabilitados == true) {
+      await _sincronizarAvisosCercanos(
+        habilitadas: true,
+        latitud: _latitud,
+        longitud: _longitud,
+        radioKm: _radio,
+      );
+    }
+  }
+
+  Future<void> _sincronizarAvisosCercanos({
+    required bool habilitadas,
+    double? latitud,
+    double? longitud,
+    required int radioKm,
+    bool silenciosa = false,
+  }) async {
+    if (!_sincronizacionHabilitada) return;
+    final uid = _uidEfectivo;
+    if (uid == null || uid.isEmpty) return;
+
+    final payload = <String, dynamic>{
+      'habilitadas': habilitadas,
+      'radioKm': radioKm,
+      if (habilitadas && latitud != null) 'latitud': latitud,
+      if (habilitadas && longitud != null) 'longitud': longitud,
+    };
+    final firma =
+        '$uid|${payload['habilitadas']}|${payload['radioKm']}|${payload['latitud']}|${payload['longitud']}';
+    if (firma == _ultimaFirmaSyncAvisos) return;
+
+    final secuencia = ++_secuenciaSyncAvisos;
+
+    try {
+      await _repositorioNotificaciones.actualizarPreferenciasCercanas(
+        habilitadas: habilitadas,
+        latitud: habilitadas ? latitud : null,
+        longitud: habilitadas ? longitud : null,
+        radioKm: radioKm,
+      );
+
+      if (uid != _uidEfectivo || secuencia != _secuenciaSyncAvisos) return;
+
+      _ultimaFirmaSyncAvisos = firma;
+      await _preferencias.guardarSincronizacionPendiente(uid, null);
+    } catch (_) {
+      if (uid != _uidEfectivo) return;
+      await _preferencias.guardarSincronizacionPendiente(uid, payload);
+      if (mounted && !silenciosa) {
+        aviso(
+          context,
+          'Preferencias guardadas en este dispositivo. Se sincronizarán cuando recuperes la conexión.',
+        );
+      }
+    }
   }
 
   void _copiarUbicacion() {
@@ -80,58 +383,112 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
   void didUpdateWidget(covariant VistaPrestador oldWidget) {
     super.didUpdateWidget(oldWidget);
 
+    if (oldWidget.disponibleParaTrabajar != widget.disponibleParaTrabajar &&
+        !_guardandoDisponibilidad) {
+      _disponibleParaTrabajar = widget.disponibleParaTrabajar;
+    }
+
+    if (oldWidget.uid != widget.uid) {
+      _copiarUbicacion();
+      _categoria = 'Todas';
+      _orden = 'recientes';
+      _busqueda.clear();
+      _busquedaAplicada = '';
+      _avisosCercanosHabilitados = null;
+      _ultimaFirmaSyncAvisos = null;
+      _secuenciaSyncAvisos += 1;
+      _inicializarYCargar();
+      return;
+    }
+
     if (oldWidget.ciudad != widget.ciudad ||
         oldWidget.sector != widget.sector ||
         oldWidget.latitud != widget.latitud ||
         oldWidget.longitud != widget.longitud) {
+      final cambioCoordenadas =
+          oldWidget.latitud != widget.latitud ||
+          oldWidget.longitud != widget.longitud;
       _copiarUbicacion();
+      if (!_tienePunto && _orden == 'cercanas') {
+        _orden = 'recientes';
+      }
       _cargar();
+      if (cambioCoordenadas && _tienePunto) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            _sincronizarAvisosTrasCambioUbicacion();
+          }
+        });
+      }
     }
   }
 
   Future<void> _cargar({bool mas = false}) async {
     final version = ++_versionConsulta;
+    final textoBusqueda = _busqueda.text.trim();
+    final ordenConsulta = (!_tienePunto && _orden == 'cercanas')
+        ? 'recientes'
+        : _orden;
 
     setState(() {
       _cargando = true;
       _error = null;
+      _orden = ordenConsulta;
 
       if (!mas) {
+        _busquedaAplicada = textoBusqueda;
         _solicitudes.clear();
         _cursor = null;
       }
     });
 
     try {
-      final textoBusqueda = _busqueda.text.trim();
-      final pagina = await _repositorio.listar({
+      final filtros = <String, String>{
         'ciudad': _ciudad,
+        'orden': ordenConsulta,
         if (_categoria != 'Todas') 'categoria': _categoria,
-        if (textoBusqueda.isNotEmpty) 'busqueda': textoBusqueda,
+        if (_busquedaAplicada.isNotEmpty) 'busqueda': _busquedaAplicada,
         if (_tienePunto) ...{
           'latitud': _latitud.toString(),
           'longitud': _longitud.toString(),
           'radio': _radio.toString(),
         },
         if (mas && _cursor != null) 'cursor': _cursor!,
-      });
+      };
+
+      final pagina = await _repositorio.listar(filtros);
 
       if (!mounted || version != _versionConsulta) return;
 
-      final uid = FirebaseAuth.instance.currentUser?.uid;
+      final uid = _uidEfectivo;
 
       setState(() {
         final ids = _solicitudes.map((s) => s['id']).toSet();
 
         _solicitudes.addAll(
           pagina.datos.where(
-            (s) => s['solicitanteUid'] != uid && ids.add(s['id']),
+            (s) =>
+                (uid == null || s['solicitanteUid'] != uid) && ids.add(s['id']),
           ),
         );
 
         _cursor = pagina.cursor;
         _cargando = false;
       });
+
+      // Si hubo cambios de avisos pendientes sin conexión, reintentarlos al recuperar conectividad.
+      if (_sincronizacionHabilitada && uid != null) {
+        final pendiente = await _preferencias.leerSincronizacionPendiente(uid);
+        if (pendiente != null && mounted && uid == _uidEfectivo) {
+          await _sincronizarAvisosCercanos(
+            habilitadas: pendiente['habilitadas'] == true,
+            latitud: (pendiente['latitud'] as num?)?.toDouble(),
+            longitud: (pendiente['longitud'] as num?)?.toDouble(),
+            radioKm: (pendiente['radioKm'] as num?)?.toInt() ?? _radio,
+            silenciosa: true,
+          );
+        }
+      }
     } catch (error) {
       if (!mounted || version != _versionConsulta) return;
 
@@ -146,7 +503,58 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
     return error.toString().replaceFirst('Exception: ', '');
   }
 
-  Future<void> _elegirZona() async {
+  Future<void> _cambiarDisponibilidad(bool nuevoValor) async {
+    if (_guardandoDisponibilidad || nuevoValor == _disponibleParaTrabajar) {
+      return;
+    }
+
+    final anterior = _disponibleParaTrabajar;
+    setState(() {
+      _disponibleParaTrabajar = nuevoValor;
+      _guardandoDisponibilidad = true;
+    });
+
+    try {
+      await _repositorioPerfil.actualizarCampos({
+        'disponibleParaTrabajar': nuevoValor,
+      });
+
+      if (!mounted) return;
+
+      widget.alCambiarDisponibilidad?.call(nuevoValor);
+      aviso(
+        context,
+        nuevoValor
+            ? 'Ahora estás disponible para trabajar.'
+            : 'Estado cambiado a no disponible. Podrás seguir gestionando tus servicios activos.',
+      );
+    } catch (error) {
+      if (!mounted) return;
+
+      setState(() {
+        _disponibleParaTrabajar = anterior;
+      });
+      aviso(
+        context,
+        'No se pudo actualizar tu disponibilidad. ${_mensajeError(error)}',
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _guardandoDisponibilidad = false;
+        });
+      }
+    }
+  }
+
+  /// Abre el selector unificado de ubicación (delegando a PantallaInicio).
+  Future<void> _solicitarCambioUbicacion() async {
+    if (widget.alCambiarUbicacion != null) {
+      await widget.alCambiarUbicacion!();
+      return;
+    }
+
+    // Respaldo solo cuando VistaPrestador se instancia aislada (p. ej. en pruebas).
     final resultado = await Navigator.of(context).push<Map<String, String>>(
       MaterialPageRoute(
         builder: (_) => PantallaElegirUbicacion(
@@ -169,6 +577,9 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
       return;
     }
 
+    await _preferencias.guardarUbicacion(_uidEfectivo, resultado);
+    if (!mounted) return;
+
     setState(() {
       _ciudad = ciudad;
       _sector = resultado['sector']?.trim() ?? '';
@@ -179,40 +590,109 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
     await _cargar();
   }
 
-  List<Map<String, dynamic>> get _resultados {
-    final texto = _busqueda.text.trim().toLowerCase();
+  Future<void> _abrirPanelFiltros() async {
+    if (_bloqueada) return;
 
-    final resultados = _solicitudes.where((s) {
-      final contenido = [
-        s['titulo'],
-        s['descripcion'],
-        s['categoria'],
-        s['sector'],
-      ].join(' ').toLowerCase();
+    final resultado = await mostrarPanelFiltrosPrestador(
+      context: context,
+      categorias: _categorias,
+      opcionesOrden: _opcionesOrden,
+      categoriaInicial: _categoria,
+      radioInicial: _radio,
+      ordenInicial: _orden,
+      tienePunto: _tienePunto,
+      avisosCercanosInicial: _sincronizacionHabilitada
+          ? (_avisosCercanosHabilitados ?? false)
+          : null,
+    );
 
-      return contenido.contains(texto);
-    }).toList();
+    if (resultado == null || !mounted) return;
 
-    resultados.sort((a, b) {
-      if (_orden == 'Cercanas') {
-        final distanciaA = (a['distanciaKm'] as num?)?.toDouble();
-        final distanciaB = (b['distanciaKm'] as num?)?.toDouble();
+    if (resultado.solicitarUbicacion) {
+      await _solicitarCambioUbicacion();
+      return;
+    }
 
-        return (distanciaA ?? double.infinity).compareTo(
-          distanciaB ?? double.infinity,
-        );
+    final nuevoOrden = (!_tienePunto && resultado.orden == 'cercanas')
+        ? 'recientes'
+        : resultado.orden;
+    final nuevoRadio = _tienePunto ? resultado.radio : _radio;
+    final nuevoAvisos = resultado.avisosCercanosHabilitados;
+
+    final cambioCategoria = resultado.categoria != _categoria;
+    final cambioRadio = nuevoRadio != _radio;
+    final cambioOrden = nuevoOrden != _orden;
+    final cambioAvisos =
+        _sincronizacionHabilitada &&
+        nuevoAvisos != null &&
+        nuevoAvisos != (_avisosCercanosHabilitados ?? false);
+
+    if (!cambioCategoria && !cambioRadio && !cambioOrden && !cambioAvisos) {
+      return;
+    }
+
+    setState(() {
+      _categoria = resultado.categoria;
+      _radio = nuevoRadio;
+      _orden = nuevoOrden;
+      if (cambioAvisos) {
+        _avisosCercanosHabilitados = nuevoAvisos;
       }
-
-      if (_orden == 'Mayor monto') {
-        return ((b['montoCentavos'] as num?) ?? 0).compareTo(
-          (a['montoCentavos'] as num?) ?? 0,
-        );
-      }
-
-      return '${b['creada'] ?? ''}'.compareTo('${a['creada'] ?? ''}');
     });
 
-    return resultados;
+    if (cambioRadio) {
+      await _preferencias.guardarRadio(_uidEfectivo, nuevoRadio);
+      if (!mounted) return;
+    }
+
+    if (cambioAvisos) {
+      await _preferencias.guardarAvisosCercanosHabilitados(
+        _uidEfectivo,
+        nuevoAvisos,
+      );
+      if (!mounted) return;
+      await _sincronizarAvisosCercanos(
+        habilitadas: nuevoAvisos,
+        latitud: nuevoAvisos ? _latitud : null,
+        longitud: nuevoAvisos ? _longitud : null,
+        radioKm: nuevoRadio,
+      );
+    } else if (cambioRadio &&
+        _avisosCercanosHabilitados == true &&
+        _tienePunto) {
+      await _sincronizarAvisosCercanos(
+        habilitadas: true,
+        latitud: _latitud,
+        longitud: _longitud,
+        radioKm: nuevoRadio,
+      );
+    }
+
+    if (!mounted) return;
+    if (cambioCategoria || cambioRadio || cambioOrden) {
+      await _cargar();
+    }
+  }
+
+  Future<void> _quitarCategoria() async {
+    if (_bloqueada || _categoria == 'Todas') return;
+    setState(() => _categoria = 'Todas');
+    await _cargar();
+  }
+
+  Future<void> _quitarOrden() async {
+    if (_bloqueada || _orden == 'recientes') return;
+    setState(() => _orden = 'recientes');
+    await _cargar();
+  }
+
+  Future<void> _quitarBusqueda() async {
+    if (_bloqueada) return;
+    setState(() {
+      _busqueda.clear();
+      _busquedaAplicada = '';
+    });
+    await _cargar();
   }
 
   String _fecha(dynamic valor) {
@@ -231,26 +711,35 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
     return 'USD ${(centavos / 100).toStringAsFixed(2)}';
   }
 
-  LatLng? _puntoSolicitud(Map<String, dynamic> solicitud) {
-    final ubicacion = solicitud['ubicacion'];
-
-    if (ubicacion is! Map) return null;
-
-    final latitud = ubicacion['latitud'];
-    final longitud = ubicacion['longitud'];
-
-    if (latitud is! num || longitud is! num) return null;
-
-    return LatLng(latitud.toDouble(), longitud.toDouble());
-  }
-
   Future<void> _verPerfil(Map<String, dynamic> solicitud) async {
     if (_ocupada) return;
 
-    final uid = solicitud['solicitanteUid']?.toString();
+    final uid = solicitud['solicitanteUid']?.toString().trim();
 
     if (uid == null || uid.isEmpty) {
       aviso(context, 'No se encontró el solicitante.');
+      return;
+    }
+
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => PantallaPerfilPrestador(
+          uidPrestador: uid,
+          rol: RolPerfilPublico.solicitante,
+          repositorio: _repositorio,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _aceptar(Map<String, dynamic> solicitud) async {
+    if (_bloqueada) return;
+
+    if (!_disponibleParaTrabajar) {
+      aviso(
+        context,
+        'Activa "Disponible para trabajar" para aceptar nuevas solicitudes.',
+      );
       return;
     }
 
@@ -259,70 +748,9 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
     });
 
     try {
-      final respuesta = await _api.enviar(
-        'GET',
-        '/perfiles/${Uri.encodeComponent(uid)}',
+      final comision = RepositorioBilletera.comision(
+        solicitud['montoCentavos'],
       );
-
-      final datos = respuesta['datos'];
-
-      if (datos is! Map) {
-        throw Exception('No se pudo interpretar el perfil.');
-      }
-
-      if (!mounted) return;
-
-      final total = (datos['totalCalificaciones'] as num?) ?? 0;
-      final promedio = datos['promedio'];
-
-      await showDialog<void>(
-        context: context,
-        builder: (dialogo) => AlertDialog(
-          title: Text('${datos['nombre'] ?? 'Solicitante'}'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('${datos['presentacion'] ?? ''}'),
-                const SizedBox(height: 16),
-                Text(
-                  total > 0 && promedio is num
-                      ? 'Calificación: ${promedio.toStringAsFixed(1)}/5 '
-                            '($total reseñas)'
-                      : 'Todavía no tiene calificaciones.',
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogo),
-              child: const Text('Cerrar'),
-            ),
-          ],
-        ),
-      );
-    } catch (error) {
-      if (mounted) aviso(context, _mensajeError(error));
-    } finally {
-      if (mounted) {
-        setState(() {
-          _ocupada = false;
-        });
-      }
-    }
-  }
-
-  Future<void> _aceptar(Map<String, dynamic> solicitud) async {
-    if (_bloqueada) return;
-
-    setState(() {
-      _ocupada = true;
-    });
-
-    try {
-      final comision = RepositorioBilletera.comision(solicitud['montoCentavos']);
 
       final confirmar = await showDialog<bool>(
         context: context,
@@ -352,7 +780,7 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
 
       if (confirmar != true || !mounted) return;
 
-      // El servidor valida el rol y evita la doble aceptación.
+      // El servidor valida el rol, la disponibilidad y evita la doble aceptación.
       await _repositorio.accion(solicitud['id'].toString(), 'aceptar');
 
       if (!mounted) return;
@@ -402,8 +830,11 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
 
       aviso(context, _mensajeError(error));
 
-      // Actualiza por si otra persona ya aceptó la solicitud.
-      await _cargar();
+      final falloConexion = error is ErrorApiHelpi && error.esErrorConexion;
+      if (!falloConexion) {
+        // Actualiza por si otra persona ya aceptó la solicitud.
+        await _cargar();
+      }
     } finally {
       if (mounted) {
         setState(() {
@@ -442,242 +873,374 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
   }
 
   void _verDetalle(Map<String, dynamic> solicitud) {
-    showDialog<void>(
-      context: context,
-      builder: (dialogo) => AlertDialog(
-        title: Text('${solicitud['titulo']}'),
-        content: SingleChildScrollView(
-          child: Text(
-            '${solicitud['descripcion']}\n\n'
-            'Categoría: ${solicitud['categoria']}\n'
-            'Lugar: ${solicitud['ciudad']} · ${solicitud['sector']}\n'
-            'Fecha: ${_fecha(solicitud['fechaServicio'])}\n'
-            'Horario: ${solicitud['horario']}\n'
-            'Monto: ${_monto(solicitud)}',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogo),
-            child: const Text('Cerrar'),
-          ),
-        ],
-      ),
+    final punto = RutasMapa.coordenadas(solicitud['ubicacion']);
+
+    mostrarDetalleSolicitudDisponible(
+      context,
+      solicitud: solicitud,
+      disponibleParaTrabajar: _disponibleParaTrabajar,
+      bloqueada: _bloqueada,
+      alAceptar: () => _aceptar(solicitud),
+      alVerSolicitante: () => _verPerfil(solicitud),
+      alComoLlegar: punto == null
+          ? null
+          : () => RutasMapa.abrirComoLlegar(
+              context,
+              latitud: punto.latitud,
+              longitud: punto.longitud,
+              titulo: '${solicitud['titulo'] ?? 'Cómo llegar'}',
+              origenLatitud: _latitud,
+              origenLongitud: _longitud,
+            ),
     );
   }
 
   Widget _banner() {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(24),
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: Image.asset(
-              'assets/imagenes/fondo_prestador.jpeg',
-              fit: BoxFit.cover,
-              excludeFromSemantics: true,
-            ),
+    return BannerBienvenidaHelpi(
+      nombre: widget.nombre,
+      subtitulo: 'Encuentra oportunidades de trabajo cerca de ti.',
+      mostrarDisponibilidad: true,
+      disponibleParaTrabajar: _disponibleParaTrabajar,
+      guardandoDisponibilidad: _guardandoDisponibilidad,
+      alCambiarDisponibilidad: _cambiarDisponibilidad,
+    );
+  }
+
+  String _textoContador(int total) {
+    if (_cursor != null) {
+      return 'Solicitudes ($total+)';
+    }
+    return 'Solicitudes ($total)';
+  }
+
+  Widget _barraResumenPrestador(int totalCargadas) {
+    return Wrap(
+      spacing: 10,
+      runSpacing: 8,
+      alignment: WrapAlignment.spaceBetween,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        // Radio actual (abre el selector de filtros o ubicación)
+        Material(
+          color: ColoresApp.blanco,
+          shape: const StadiumBorder(
+            side: BorderSide(color: ColoresApp.bordeSuave),
           ),
-          const Positioned.fill(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [
-                    Color(0xF215324F),
-                    Color(0xCC15324F),
-                    Color(0x8015324F),
-                  ],
-                ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: const Key('boton_radio_rapido_prestador'),
+            onTap: _bloqueada
+                ? null
+                : (_tienePunto ? _abrirPanelFiltros : _solicitarCambioUbicacion),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.location_on_outlined,
+                    size: 16,
+                    color: ColoresApp.turquesaPrincipal,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    _tienePunto ? '$_radio km' : 'Sin ubicación',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: ColoresApp.azulMarino,
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.all(26),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'CONECTA, AYUDA Y CRECE',
-                  style: TextStyle(
-                    color: ColoresApp.verdeMenta,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1.5,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  widget.nombre.trim().isEmpty
-                      ? 'Tus habilidades pueden ayudar.'
-                      : '¡Hola, ${widget.nombre.trim().split(' ').first}!',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 27,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  'Encuentra solicitudes en $_ciudad '
-                  'y comparte lo que sabes hacer.',
-                  style: const TextStyle(color: Colors.white),
-                ),
-              ],
+        ),
+
+        // Acción de actualizar
+        TextButton.icon(
+          key: const Key('boton_actualizar_solicitudes'),
+          style: TextButton.styleFrom(
+            foregroundColor: ColoresApp.turquesaPrincipal,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            minimumSize: const Size(0, 36),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            textStyle: const TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
             ),
+          ),
+          onPressed: _bloqueada ? null : () => _cargar(),
+          icon: const Icon(Icons.refresh_rounded, size: 17),
+          label: const Text('Actualizar'),
+        ),
+
+        // Contador real de solicitudes cargadas
+        Text(
+          _textoContador(totalCargadas),
+          key: const Key('contador_solicitudes_prestador'),
+          style: const TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w600,
+            color: ColoresApp.textoSecundario,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _avisoSinUbicacion() {
+    return Container(
+      key: const Key('aviso_sin_ubicacion_prestador'),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: ColoresApp.verdeMenta.withValues(alpha: 0.72),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: ColoresApp.bordeSuave),
+      ),
+      child: Row(
+        children: [
+          const Icon(
+            Icons.location_on_outlined,
+            size: 18,
+            color: ColoresApp.verdeAzulado,
+          ),
+          const SizedBox(width: 8),
+          const Expanded(
+            child: Text(
+              'Selecciona tu ubicación para buscar por distancia.',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: ColoresApp.azulTitulo,
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          TextButton(
+            key: const Key('boton_ubicar_desde_aviso'),
+            style: TextButton.styleFrom(
+              foregroundColor: ColoresApp.turquesaOscuro,
+              minimumSize: const Size(0, 38),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              textStyle: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            onPressed: _bloqueada ? null : _solicitarCambioUbicacion,
+            child: const Text('Seleccionar'),
           ),
         ],
       ),
     );
   }
 
-  Widget _tarjeta(Map<String, dynamic> solicitud) {
-    final distancia = solicitud['distanciaKm'];
+  Widget _chipsFiltrosActivos() {
+    final chips = <Widget>[];
 
-    return TarjetaHelpi(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+    if (_categoria != 'Todas') {
+      chips.add(
+        _ChipFiltroActivo(
+          key: const Key('chip_filtro_categoria'),
+          etiqueta: _categoria,
+          colorTexto: ColoresApp.negroDestacado,
+          alEliminar: _bloqueada ? null : _quitarCategoria,
+        ),
+      );
+    }
+
+    if (_orden != 'recientes') {
+      chips.add(
+        _ChipFiltroActivo(
+          key: const Key('chip_filtro_orden'),
+          etiqueta: _etiquetaOrdenActual,
+          colorTexto: ColoresApp.turquesaOscuro,
+          alEliminar: _bloqueada ? null : _quitarOrden,
+        ),
+      );
+    }
+
+    if (_busquedaAplicada.isNotEmpty) {
+      chips.add(
+        _ChipFiltroActivo(
+          key: const Key('chip_filtro_busqueda'),
+          etiqueta: '"$_busquedaAplicada"',
+          colorTexto: ColoresApp.turquesaOscuro,
+          alEliminar: _bloqueada ? null : _quitarBusqueda,
+        ),
+      );
+    }
+
+    if (chips.isEmpty) return const SizedBox.shrink();
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
         children: [
-          Text(
-            '${solicitud['titulo']}',
-            style: Theme.of(context).textTheme.titleLarge,
-          ),
-          const SizedBox(height: 8),
-          Text('${solicitud['categoria']}'),
-          const SizedBox(height: 12),
-          Text(
-            '${solicitud['descripcion']}',
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-          ),
-          const SizedBox(height: 12),
-          Text('${solicitud['ciudad']} · ${solicitud['sector']}'),
-          if (distancia is num) ...[
-            Text(
-              '${distancia.toStringAsFixed(1)} km en línea recta '
-              'desde tu punto de búsqueda',
-            ),
-            Row(
-              children: [
-                const Icon(
-                  Icons.directions_car_outlined,
-                  size: 16,
-                  color: ColoresApp.verdeAzulado,
-                ),
-                const SizedBox(width: 4),
-                Text(
-                  RutasMapa.textoTiempo(distancia.toDouble()),
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w600,
-                    color: ColoresApp.verdeAzulado,
-                  ),
-                ),
-              ],
-            ),
+          for (var i = 0; i < chips.length; i++) ...[
+            if (i > 0) const SizedBox(width: 8),
+            chips[i],
           ],
-          const SizedBox(height: 8),
-          Text(_fecha(solicitud['fechaServicio'])),
-          Text('${solicitud['horario']}'),
-          const SizedBox(height: 12),
-          Text(
-            _monto(solicitud),
-            style: const TextStyle(
-              color: ColoresApp.verdeAzulado,
-              fontSize: 24,
-              fontWeight: FontWeight.w800,
-            ),
-          ),
-          const SizedBox(height: 16),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              OutlinedButton(
-                onPressed: _bloqueada ? null : () => _verDetalle(solicitud),
-                child: const Text('Ver detalle'),
-              ),
-              TextButton(
-                onPressed: _bloqueada ? null : () => _verPerfil(solicitud),
-                child: const Text('Ver solicitante'),
-              ),
-              TextButton(
-                onPressed: _bloqueada ? null : () => _ocultar(solicitud),
-                child: const Text('Ocultar'),
-              ),
-              if (RutasMapa.coordenadas(solicitud['ubicacion']) case final punto?)
-                TextButton.icon(
-                  onPressed: () => RutasMapa.abrirComoLlegar(
-                    context,
-                    latitud: punto.latitud,
-                    longitud: punto.longitud,
-                    titulo: '${solicitud['titulo'] ?? 'Cómo llegar'}',
-                    origenLatitud: _latitud,
-                    origenLongitud: _longitud,
-                  ),
-                  icon: const Icon(Icons.directions_outlined, size: 18),
-                  label: const Text('Cómo llegar'),
-                ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          FilledButton.icon(
-            onPressed: _bloqueada ? null : () => _aceptar(solicitud),
-            icon: const Icon(Icons.handshake_outlined),
-            label: const Text('Aceptar servicio'),
-          ),
         ],
       ),
     );
   }
 
   Widget _mapa(List<Map<String, dynamic>> resultados) {
-    final puntos = resultados
-        .where((solicitud) => _puntoSolicitud(solicitud) != null)
-        .toList();
+    return MapaSolicitudesPrestador(
+      solicitudes: resultados,
+      radioKm: _radio,
+      latitud: _latitud,
+      longitud: _longitud,
+      bloqueada: _bloqueada,
+      tileProvider: widget.tileProviderMapa,
+      forzarErrorMapa: widget.forzarErrorMapa,
+      alVerDetalle: _verDetalle,
+      alVolverALista: () {
+        if (mounted) {
+          setState(() => _mostrarMapa = false);
+        }
+      },
+      alSeleccionarUbicacion: _solicitarCambioUbicacion,
+    );
+  }
 
-    final centro = _tienePunto
-        ? LatLng(_latitud!, _longitud!)
-        : puntos.isNotEmpty
-        ? _puntoSolicitud(puntos.first)!
-        : null;
-
-    if (centro == null) {
-      return const Text(
-        'Selecciona una zona de búsqueda para centrar el mapa.',
-      );
-    }
-
-    return SizedBox(
-      height: 320,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(20),
-        child: GoogleMap(
-          key: ValueKey('${centro.latitude}:${centro.longitude}'),
-          initialCameraPosition: CameraPosition(target: centro, zoom: 13),
-          myLocationEnabled: false,
-          myLocationButtonEnabled: false,
-          markers: {
-            if (_tienePunto)
-              Marker(
-                markerId: const MarkerId('zona_busqueda'),
-                position: LatLng(_latitud!, _longitud!),
-                icon: BitmapDescriptor.defaultMarkerWithHue(
-                  BitmapDescriptor.hueAzure,
+  Widget _estadoError() {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: ColoresApp.blanco,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFFFAD1C8)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.cloud_off_rounded, color: ColoresApp.coral, size: 22),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'No pudimos cargar las solicitudes.',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: ColoresApp.azulTitulo,
+                  ),
                 ),
-                infoWindow: const InfoWindow(title: 'Tu punto de búsqueda'),
               ),
-            ...puntos.map(
-              (solicitud) => Marker(
-                markerId: MarkerId(solicitud['id'].toString()),
-                position: _puntoSolicitud(solicitud)!,
-                infoWindow: InfoWindow(
-                  title: '${solicitud['titulo']}',
-                  snippet: _monto(solicitud),
-                  onTap: () => _verDetalle(solicitud),
-                ),
+            ],
+          ),
+          if (_error != null && _error!.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              _error!,
+              style: const TextStyle(
+                fontSize: 13,
+                color: ColoresApp.grisDescripcion,
               ),
             ),
-          },
-        ),
+          ],
+          const SizedBox(height: 10),
+          FilledButton.tonalIcon(
+            onPressed: _bloqueada
+                ? null
+                : () => _cargar(mas: _solicitudes.isNotEmpty),
+            icon: const Icon(Icons.refresh_rounded, size: 18),
+            label: const Text('Reintentar'),
+          ),
+        ],
       ),
+    );
+  }
+
+  String _descripcionEstadoVacio() {
+    if (!_tienePunto) {
+      return 'Selecciona una ubicación para buscar solicitudes cercanas.';
+    }
+    if (_tieneFiltrosActivos) {
+      return 'Prueba ajustando o limpiando los filtros activos.';
+    }
+    final radioMaximo = PreferenciasPrestador.radiosDisponibles.last;
+    if (_radio >= radioMaximo) {
+      return 'Por ahora no hay servicios publicados en tu zona.';
+    }
+    return 'Prueba ampliando el radio de búsqueda.';
+  }
+
+  Widget _estadoVacio() {
+    return Container(
+      key: const Key('estado_vacio_prestador'),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+      decoration: BoxDecoration(
+        color: ColoresApp.blanco,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: ColoresApp.bordeSuave),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: const BoxDecoration(
+              color: ColoresApp.verdeMenta,
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(
+              Icons.search_off_rounded,
+              color: ColoresApp.turquesaPrincipal,
+              size: 20,
+            ),
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'No hay solicitudes disponibles',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 14.5,
+              fontWeight: FontWeight.w700,
+              color: ColoresApp.azulMarino,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            _descripcionEstadoVacio(),
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 13,
+              color: ColoresApp.textoSecundario,
+              height: 1.35,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _construirTarjetaSolicitud(Map<String, dynamic> solicitud) {
+    final punto = RutasMapa.coordenadas(solicitud['ubicacion']);
+    return TarjetaSolicitudDisponible(
+      solicitud: solicitud,
+      bloqueada: _bloqueada,
+      disponibleParaTrabajar: _disponibleParaTrabajar,
+      alVerDetalle: () => _verDetalle(solicitud),
+      alAceptar: () => _aceptar(solicitud),
+      alVerSolicitante: () => _verPerfil(solicitud),
+      alOcultar: () => _ocultar(solicitud),
+      alComoLlegar: punto == null
+          ? null
+          : () => RutasMapa.abrirComoLlegar(
+              context,
+              latitud: punto.latitud,
+              longitud: punto.longitud,
+              titulo: '${solicitud['titulo'] ?? 'Cómo llegar'}',
+              origenLatitud: _latitud,
+              origenLongitud: _longitud,
+            ),
     );
   }
 
@@ -690,163 +1253,205 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
 
   @override
   Widget build(BuildContext context) {
-    final resultados = _resultados;
+    final resultados = _solicitudes;
+    final chipsActivos = _chipsFiltrosActivos();
+    final tieneChips = chipsActivos is! SizedBox;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _banner(),
-        const SizedBox(height: 24),
-        Text(
-          'Solicitudes disponibles',
-          style: Theme.of(context).textTheme.headlineMedium,
-        ),
-        const SizedBox(height: 12),
-        OutlinedButton.icon(
-          onPressed: _bloqueada ? null : _elegirZona,
-          icon: const Icon(Icons.location_on_outlined),
-          label: Text(_sector.isEmpty ? _ciudad : '$_ciudad · $_sector'),
-        ),
-        if (!_tienePunto) ...[
-          const SizedBox(height: 8),
-          const Text(
-            'Selecciona un punto para activar el filtro por distancia.',
-          ),
-        ],
-        const SizedBox(height: 16),
-        TextField(
-          controller: _busqueda,
-          decoration: InputDecoration(
-            labelText: 'Buscar por título',
-            hintText: 'Ej. Reparación, Tutoría…',
-            helperText: 'Búsqueda por prefijo del título (pulsa Enter o la lupa para buscar en el servidor).',
-            prefixIcon: const Icon(Icons.search),
-            suffixIcon: _busqueda.text.isNotEmpty
-                ? IconButton(
-                    tooltip: 'Limpiar búsqueda',
-                    icon: const Icon(Icons.clear),
-                    onPressed: () {
-                      setState(() => _busqueda.clear());
-                      _cargar();
-                    },
-                  )
-                : null,
-          ),
-          onChanged: (_) => setState(() {}),
-          onSubmitted: (_) => _cargar(),
-        ),
-        const SizedBox(height: 16),
-        Wrap(
-          spacing: 20,
-          runSpacing: 12,
-          crossAxisAlignment: WrapCrossAlignment.center,
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: _anchoMaximoContenido),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            DropdownButton<String>(
-              value: _categoria,
-              items: _categorias.map((categoria) {
-                return DropdownMenuItem(
-                  value: categoria,
-                  child: Text(categoria),
-                );
-              }).toList(),
-              onChanged: _bloqueada
-                  ? null
-                  : (valor) {
-                      if (valor == null) return;
-                      setState(() => _categoria = valor);
-                      _cargar();
-                    },
+            // 1. Banner de bienvenida con disponibilidad integrada
+            _banner(),
+
+            // 2. Aviso temporal de ubicación solo si faltan coordenadas
+            if (!_tienePunto) ...[
+              const SizedBox(height: 10),
+              _avisoSinUbicacion(),
+            ],
+
+            const SizedBox(height: 14),
+
+            // 3. Primera fila de controles: Buscar servicios + Filtros + Lista/Mapa
+            BuscadorSolicitudes(
+              controlador: _busqueda,
+              bloqueada: _bloqueada,
+              cantidadFiltrosActivos: _cantidadFiltrosPanelActivos,
+              alCambiarTexto: (_) => setState(() {}),
+              alBuscar: () => _cargar(),
+              alLimpiarTexto: _quitarBusqueda,
+              alAbrirFiltros: _abrirPanelFiltros,
+              mostrarMapa: _mostrarMapa,
+              alCambiarVista: (verMapa) {
+                setState(() => _mostrarMapa = verMapa);
+              },
             ),
-            DropdownButton<int>(
-              value: _radio,
-              items: [2, 5, 10, 25, 50, 100].map((radio) {
-                return DropdownMenuItem(
-                  value: radio,
-                  child: Text('Hasta $radio km'),
-                );
-              }).toList(),
-              onChanged: _bloqueada || !_tienePunto
-                  ? null
-                  : (valor) {
-                      if (valor == null) return;
-                      setState(() => _radio = valor);
-                      _cargar();
-                    },
-            ),
-            DropdownButton<String>(
-              value: _orden,
-              items: ['Recientes', 'Cercanas', 'Mayor monto'].map((orden) {
-                return DropdownMenuItem(
-                  value: orden,
-                  enabled: orden != 'Cercanas' || _tienePunto,
-                  child: Text(orden),
-                );
-              }).toList(),
-              onChanged: _bloqueada
-                  ? null
-                  : (valor) {
-                      if (valor != null) setState(() => _orden = valor);
-                    },
-            ),
-            OutlinedButton.icon(
-              onPressed: _bloqueada ? null : () => _cargar(),
-              icon: const Icon(Icons.refresh),
-              label: const Text('Actualizar'),
-            ),
+
+            const SizedBox(height: 10),
+
+            // 4. Segunda fila: Radio + Actualizar + Contador real
+            _barraResumenPrestador(resultados.length),
+
+            // 5. Etiquetas de filtros activos (si existen)
+            if (tieneChips) ...[const SizedBox(height: 10), chipsActivos],
+
+            const SizedBox(height: 12),
+
+            if (_ocupada) ...[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(999),
+                child: const LinearProgressIndicator(minHeight: 3),
+              ),
+              const SizedBox(height: 12),
+            ],
+
+            if (_error != null) ...[
+              _estadoError(),
+              const SizedBox(height: 12),
+            ],
+
+            // 6. Mapa o listado responsive de tarjetas de solicitudes
+            if (_mostrarMapa) ...[
+              _mapa(resultados),
+              const SizedBox(height: 14),
+            ] else ...[
+              if (!_cargando && _error == null && resultados.isEmpty)
+                _estadoVacio(),
+              if (resultados.isNotEmpty)
+                LayoutBuilder(
+                  builder: (_, espacioTarjetas) {
+                    final dosColumnas = espacioTarjetas.maxWidth >= 720;
+                    if (!dosColumnas) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          for (final solicitud in resultados)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 12),
+                              child: _construirTarjetaSolicitud(solicitud),
+                            ),
+                        ],
+                      );
+                    }
+
+                    final filas = <List<Map<String, dynamic>>>[];
+                    for (var i = 0; i < resultados.length; i += 2) {
+                      final fin = (i + 2).clamp(0, resultados.length);
+                      filas.add(resultados.sublist(i, fin));
+                    }
+
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final fila in filas)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Expanded(
+                                  child: _construirTarjetaSolicitud(fila[0]),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: fila.length > 1
+                                      ? _construirTarjetaSolicitud(fila[1])
+                                      : const SizedBox.shrink(),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+            ],
+
+            if (_cargando)
+              const Padding(
+                padding: EdgeInsets.all(24),
+                child: Center(child: CircularProgressIndicator()),
+              ),
+
+            if (_cursor != null && _error == null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(double.infinity, 48),
+                    foregroundColor: ColoresApp.turquesaOscuro,
+                    side: const BorderSide(color: ColoresApp.verdeAzulado),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                  onPressed: _bloqueada ? null : () => _cargar(mas: true),
+                  icon: const Icon(Icons.expand_more_rounded),
+                  label: const Text('Cargar más solicitudes'),
+                ),
+              ),
           ],
         ),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('Mostrar mapa'),
-          value: _mostrarMapa,
-          onChanged: (valor) => setState(() => _mostrarMapa = valor),
-        ),
-        if (_mostrarMapa) ...[_mapa(resultados), const SizedBox(height: 20)],
-        Text('${resultados.length} solicitudes cargadas coinciden'),
-        const SizedBox(height: 16),
-        if (_error != null) ...[
-          TarjetaHelpi(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(_error!),
-                TextButton(
-                  onPressed: _bloqueada
-                      ? null
-                      : () => _cargar(mas: _solicitudes.isNotEmpty),
-                  child: const Text('Reintentar'),
+      ),
+    );
+  }
+}
+
+class _ChipFiltroActivo extends StatelessWidget {
+  const _ChipFiltroActivo({
+    super.key,
+    required this.etiqueta,
+    required this.colorTexto,
+    this.alEliminar,
+  });
+
+  final String etiqueta;
+  final Color colorTexto;
+  final VoidCallback? alEliminar;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: EdgeInsets.fromLTRB(12, 6, alEliminar != null ? 6 : 12, 6),
+      decoration: BoxDecoration(
+        color: ColoresApp.verdeMenta,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            etiqueta,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: colorTexto,
+            ),
+          ),
+          if (alEliminar != null) ...[
+            const SizedBox(width: 4),
+            Semantics(
+              button: true,
+              label: 'Quitar filtro $etiqueta',
+              child: InkWell(
+                borderRadius: BorderRadius.circular(999),
+                onTap: alEliminar,
+                child: const Padding(
+                  padding: EdgeInsets.all(2),
+                  child: Icon(
+                    Icons.close_rounded,
+                    size: 16,
+                    color: ColoresApp.turquesaOscuro,
+                  ),
                 ),
-              ],
+              ),
             ),
-          ),
-          const SizedBox(height: 16),
+          ],
         ],
-        if (_ocupada) const LinearProgressIndicator(),
-        if (!_cargando && _error == null && resultados.isEmpty)
-          const TarjetaHelpi(
-            child: Text(
-              'No hay solicitudes disponibles en los datos cargados '
-              'para estos filtros. Prueba otra zona o categoría. '
-              'Tus propias publicaciones no aparecen aquí.',
-            ),
-          ),
-        ...resultados.map(
-          (solicitud) => Padding(
-            padding: const EdgeInsets.only(bottom: 16),
-            child: _tarjeta(solicitud),
-          ),
-        ),
-        if (_cargando)
-          const Padding(
-            padding: EdgeInsets.all(24),
-            child: Center(child: CircularProgressIndicator()),
-          ),
-        if (_cursor != null && _error == null)
-          OutlinedButton(
-            onPressed: _bloqueada ? null : () => _cargar(mas: true),
-            child: const Text('Cargar más solicitudes'),
-          ),
-      ],
+      ),
     );
   }
 }

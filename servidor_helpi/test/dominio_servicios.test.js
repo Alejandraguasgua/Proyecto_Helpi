@@ -461,15 +461,21 @@ test('Notificaciones (Módulo 2): generación en los 5 eventos, destinatarios e 
   avisosSolicitante = await servicio.listarNotificaciones(uidSolicitante);
   assert.equal(avisosSolicitante.datos.length, 3);
 
-  // 4. Solicitante confirma -> genera notificación para el prestador
+  // 4. Solicitante confirma -> genera notificaciones para el prestador (completado + invitación a calificar)
   instanteMs += 1000;
   await servicio.cambiarEstado(uidSolicitante, solicitudId, 'confirmar');
 
   avisosPrestador = await servicio.listarNotificaciones(uidPrestador);
-  assert.equal(avisosPrestador.datos.length, 1);
-  assert.equal(avisosPrestador.datos[0].tipo, 'servicio_completado');
-  assert.equal(avisosPrestador.datos[0].titulo, 'Servicio completado');
-  assert.equal(avisosPrestador.datos[0].uid, uidPrestador);
+  assert.equal(avisosPrestador.datos.length, 2);
+  assert.deepEqual(
+    new Set(avisosPrestador.datos.map((n) => n.tipo)),
+    new Set(['servicio_completado', 'calificar_servicio']),
+  );
+  const avisoCompletado = avisosPrestador.datos.find(
+    (n) => n.tipo === 'servicio_completado',
+  );
+  assert.equal(avisoCompletado.titulo, 'Servicio completado');
+  assert.equal(avisoCompletado.uid, uidPrestador);
 
   // 5. Cancelación en una segunda solicitud aceptada -> notifica a la contraparte
   const segundaSolicitud = await servicio.crear(uidSolicitante, {
@@ -496,7 +502,7 @@ test('Notificaciones (Módulo 2): generación en los 5 eventos, destinatarios e 
   );
 
   avisosPrestador = await servicio.listarNotificaciones(uidPrestador);
-  assert.equal(avisosPrestador.datos.length, 2);
+  assert.equal(avisosPrestador.datos.length, 3);
   assert.equal(avisosPrestador.datos[0].tipo, 'servicio_cancelado');
   assert.equal(avisosPrestador.datos[0].titulo, 'Servicio cancelado');
   assert.ok(
@@ -516,40 +522,70 @@ test('Notificaciones (Módulo 2): permisos, lectura idempotente, paginación est
   almacen.datos = base.almacen.datos;
   const { solicitudId, uidSolicitante, uidPrestador, uidTercero } = base;
 
-  // Generar 3 avisos para uidSolicitante (2 de ellos con la misma marca de tiempo para probar desempate por id)
+  // Generar avisos para uidSolicitante (aceptar e iniciar comparten marca de tiempo para probar desempate por id)
   await servicio.cambiarEstado(uidPrestador, solicitudId, 'aceptar');
   await servicio.cambiarEstado(uidPrestador, solicitudId, 'iniciar');
   instanteMs += 5000;
   await servicio.cambiarEstado(uidPrestador, solicitudId, 'finalizar');
 
-  // También generar 1 aviso para uidPrestador para comprobar filtrado por usuario antes de paginar
+  // Confirmar genera 'servicio_completado' para uidPrestador y 'calificar_servicio' para uidSolicitante
   instanteMs += 5000;
   await servicio.cambiarEstado(uidSolicitante, solicitudId, 'confirmar');
 
   // 1. Paginación estable de más reciente a más antiguo filtrando por uidSolicitante
+  // Secuencia esperada para uidSolicitante (4 avisos):
+  // calificar_servicio (T+10s) -> finalizacion_solicitada (T+5s) -> desempate por id entre solicitud_aceptada y servicio_iniciado (T)
   const pagina1 = await servicio.listarNotificaciones(
     uidSolicitante,
     undefined,
-    2,
+    3,
   );
-  assert.equal(pagina1.datos.length, 2);
+  assert.equal(pagina1.datos.length, 3);
   assert.ok(pagina1.siguienteCursor);
-  assert.equal(pagina1.datos[0].tipo, 'finalizacion_solicitada');
+  assert.equal(pagina1.datos[0].tipo, 'calificar_servicio');
+  assert.equal(pagina1.datos[1].tipo, 'finalizacion_solicitada');
+  assert.ok(
+    pagina1.datos[0].creada > pagina1.datos[1].creada,
+    'calificar_servicio debe generarse después de finalizacion_solicitada',
+  );
 
   const pagina2 = await servicio.listarNotificaciones(
     uidSolicitante,
     pagina1.siguienteCursor,
-    2,
+    3,
   );
   assert.equal(pagina2.datos.length, 1);
   assert.equal(pagina2.siguienteCursor, null);
 
-  // Verificar que los 3 avisos de las dos páginas son distintos y todos pertenecen a uidSolicitante
-  const idsPaginados = [
-    ...pagina1.datos.map((d) => d.id),
-    ...pagina2.datos.map((d) => d.id),
-  ];
-  assert.equal(new Set(idsPaginados).size, 3);
+  // Verificar que los 4 avisos de las dos páginas son distintos, sin duplicados y pertenecen a uidSolicitante
+  const avisosSolicitante = [...pagina1.datos, ...pagina2.datos];
+  const idsPaginados = avisosSolicitante.map((d) => d.id);
+  assert.equal(new Set(idsPaginados).size, 4);
+  assert.ok(
+    avisosSolicitante.every(
+      (n) => n.uid === uidSolicitante && n.destinatarioUid === uidSolicitante,
+    ),
+  );
+  assert.deepEqual(
+    new Set(avisosSolicitante.map((n) => n.tipo)),
+    new Set([
+      'calificar_servicio',
+      'finalizacion_solicitada',
+      'solicitud_aceptada',
+      'servicio_iniciado',
+    ]),
+  );
+
+  // Verificar que uidPrestador recibió servicio_completado y calificar_servicio (calificaciones mutuas)
+  const avisosPrestador = await servicio.listarNotificaciones(uidPrestador);
+  assert.equal(avisosPrestador.datos.length, 2);
+  assert.deepEqual(
+    new Set(avisosPrestador.datos.map((n) => n.tipo)),
+    new Set(['servicio_completado', 'calificar_servicio']),
+  );
+  assert.ok(
+    avisosPrestador.datos.every((n) => n.destinatarioUid === uidPrestador),
+  );
 
   // 2. Permisos: otro usuario (uidPrestador o uidTercero) NO puede marcar una notificación de uidSolicitante
   const idAvisoSolicitante = pagina1.datos[0].id;
@@ -619,7 +655,11 @@ test('Notificaciones (Módulo 2): permisos, lectura idempotente, paginación est
   assert.equal(solicitudSinCambios.prestadorUid, null);
 
   const avisosTrasFallo = await servicio.listarNotificaciones(uidSolicitante);
-  assert.equal(avisosTrasFallo.datos.length, 3);
+  assert.equal(avisosTrasFallo.datos.length, 4);
+  assert.equal(
+    avisosTrasFallo.datos.some((n) => n.solicitudId === solicitudNueva.id),
+    false,
+  );
 });
 
 test('Rutas HTTP /api/notificaciones: toma el UID del token autenticado e ignora parámetros externos', async () => {
@@ -1523,12 +1563,26 @@ test('Módulo 4: edición de perfil sin pérdida de términos, calificaciones co
     sector: 'Norte',
   });
 
-  // Asegurar que la solicitud base tenga fecha futura respecto al reloj del sistema
+  // Asegurar que la solicitud base tenga fecha futura relativa al momento de ejecución
+  const unDiaMs = 24 * 60 * 60 * 1000;
+  const fechaServicioBase = new Date(Date.now() + 7 * unDiaMs).toISOString();
+  const fechaServicioSegunda = new Date(Date.now() + 10 * unDiaMs).toISOString();
+
   const docSolicitudBase = await almacen.get(`solicitudes/${solicitudId}`);
   await almacen.set(`solicitudes/${solicitudId}`, {
     ...docSolicitudBase,
-    fechaServicio: '2026-11-25T15:00:00.000Z',
+    fechaServicio: fechaServicioBase,
   });
+
+  // Verificar condiciones previas del prestador: aprobado, disponible y con saldo suficiente
+  const perfilPrestadorPrevio = await almacen.get(`usuarios/${uidPrestador}`);
+  const billeteraPrestadorPrevia = await almacen.get(`billeteras/${uidPrestador}`);
+  assert.equal(perfilPrestadorPrevio.estadoProveedor, 'aprobado');
+  assert.notEqual(perfilPrestadorPrevio.disponibleParaTrabajar, false);
+  assert.ok(
+    (billeteraPrestadorPrevia?.disponibleCentavos ?? 0) >=
+      calcularComision(docSolicitudBase.montoCentavos),
+  );
 
   const usuariosEliminadosAuth = [];
   const authFalso = {
@@ -1640,11 +1694,18 @@ test('Módulo 4: edición de perfil sin pérdida de términos, calificaciones co
   assert.equal(usuariosEliminadosAuth.length, 0);
 
   // Avanzar solicitudId a Aceptada y comprobar que tampoco el prestador puede eliminar su cuenta mientras esté activa
-  await peticionExpress({
+  const respAceptar = await peticionExpress({
     metodo: 'POST',
     url: `/api/solicitudes/${solicitudId}/aceptar`,
     token: 'token_prestador',
   });
+  assert.equal(respAceptar.status, 200);
+  assert.equal(respAceptar.body.estado, 'Aceptada');
+  assert.equal(respAceptar.body.prestadorUid, uidPrestador);
+
+  const solicitudAceptadaDoc = await almacen.get(`solicitudes/${solicitudId}`);
+  assert.equal(solicitudAceptadaDoc.estado, 'Aceptada');
+  assert.equal(solicitudAceptadaDoc.prestadorUid, uidPrestador);
 
   const eliminarPrestadorConServicioActivo = await peticionExpress({
     metodo: 'DELETE',
@@ -1652,25 +1713,33 @@ test('Módulo 4: edición de perfil sin pérdida de términos, calificaciones co
     token: 'token_prestador',
   });
   assert.equal(eliminarPrestadorConServicioActivo.status, 409);
+  assert.equal(usuariosEliminadosAuth.length, 0);
+
+  const perfilPrestadorIntacto = await almacen.get(`usuarios/${uidPrestador}`);
+  assert.ok(perfilPrestadorIntacto);
+  assert.equal(perfilPrestadorIntacto.uid, uidPrestador);
 
   // Avanzar solicitudId hasta Completada
-  await peticionExpress({
+  const respIniciar = await peticionExpress({
     metodo: 'POST',
     url: `/api/solicitudes/${solicitudId}/iniciar`,
     token: 'token_prestador',
   });
-  await peticionExpress({
+  assert.equal(respIniciar.status, 200);
+  const respFinalizar = await peticionExpress({
     metodo: 'POST',
     url: `/api/solicitudes/${solicitudId}/finalizar`,
     token: 'token_prestador',
   });
-  await peticionExpress({
+  assert.equal(respFinalizar.status, 200);
+  const respConfirmar = await peticionExpress({
     metodo: 'POST',
     url: `/api/solicitudes/${solicitudId}/confirmar`,
     token: 'token_solicitante',
   });
+  assert.equal(respConfirmar.status, 200);
 
-  // 4. Permisos de calificación: ni un tercero ni el propio prestador pueden calificar al prestador -> 403
+  // 4. Permisos de calificación: un tercero ajeno es rechazado (403); el prestador solo califica al solicitante (nunca a sí mismo)
   const calificarPorTercero = await peticionExpress({
     metodo: 'POST',
     url: `/api/solicitudes/${solicitudId}/calificaciones`,
@@ -1683,9 +1752,11 @@ test('Módulo 4: edición de perfil sin pérdida de términos, calificaciones co
     metodo: 'POST',
     url: `/api/solicitudes/${solicitudId}/calificaciones`,
     token: 'token_prestador',
-    body: { estrellas: 5, comentario: 'Me autocalifico.' },
+    body: { estrellas: 5, comentario: 'Excelente solicitante.' },
   });
-  assert.equal(calificarPorPrestador.status, 403);
+  assert.equal(calificarPorPrestador.status, 200);
+  assert.equal(calificarPorPrestador.body.destinoUid, uidSolicitante);
+  assert.equal(calificarPorPrestador.body.rolDestino, 'solicitante');
 
   // 5. El solicitante califica válidamente al prestador (5 estrellas + comentario)
   const calificarValida = await peticionExpress({
@@ -1724,7 +1795,7 @@ test('Módulo 4: edición de perfil sin pérdida de términos, calificaciones co
       ciudad: 'Riobamba',
       sector: 'Centro',
       horario: '16:00 a 17:00',
-      fechaServicio: '2026-11-22T16:00:00.000Z',
+      fechaServicio: fechaServicioSegunda,
       montoCentavos: 1200,
       ubicacion: { latitud: -1.67, longitud: -78.65 },
     },

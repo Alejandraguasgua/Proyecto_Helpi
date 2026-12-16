@@ -9,6 +9,14 @@ function normalizarTexto(valor) {
     .trim();
 }
 
+function compararTextoExacto(a, b) {
+  const sa = String(a || '');
+  const sb = String(b || '');
+  if (sa < sb) return -1;
+  if (sa > sb) return 1;
+  return 0;
+}
+
 function normalizarValorFirestore(valor) {
   if (valor == null) return valor;
 
@@ -171,18 +179,68 @@ class AlmacenFirestore {
     };
   }
 
-  async listCalificaciones(destinoUid, cursor, limite = 10) {
+  async listReclamosAdmin(estado, cursor, limite = 20) {
+    const instantanea = await this.db
+      .collection('reclamos')
+      .where('estado', '==', estado)
+      .get();
+
+    const lista = instantanea.docs.map((documento) => ({
+      ...normalizarValorFirestore(documento.data()),
+      id: documento.id,
+    }));
+
+    lista.sort((a, b) => {
+      const cmpFecha = String(b.creadoEn || '').localeCompare(
+        String(a.creadoEn || ''),
+      );
+      if (cmpFecha !== 0) return cmpFecha;
+      return String(b.id || '').localeCompare(String(a.id || ''));
+    });
+
+    let filtrados = lista;
+    if (cursor) {
+      const [cursorFecha, cursorId] = String(cursor).split('|');
+      filtrados = lista.filter(
+        (item) =>
+          String(item.creadoEn || '') < cursorFecha ||
+          (String(item.creadoEn || '') === cursorFecha &&
+            String(item.id || '') < cursorId),
+      );
+    }
+
+    const datos = filtrados.slice(0, limite);
+    const ultimo = datos.at(-1);
+
+    return {
+      datos,
+      siguienteCursor:
+        filtrados.length > limite &&
+        datos.length === limite &&
+        ultimo
+          ? `${ultimo.creadoEn}|${ultimo.id}`
+          : null,
+    };
+  }
+
+  async listCalificaciones(destinoUid, cursor, limite = 10, rol = null) {
     const instantanea = await this.db
       .collection('calificaciones')
       .where('destinoUid', '==', destinoUid)
       .get();
 
-    const delPrestador = instantanea.docs.map((documento) => ({
-      ...normalizarValorFirestore(documento.data()),
-      id: documento.id,
-    }));
+    const delUsuario = instantanea.docs
+      .map((documento) => ({
+        ...normalizarValorFirestore(documento.data()),
+        id: documento.id,
+      }))
+      .filter((item) => {
+        if (!rol) return true;
+        const rolItem = item.rolDestino || 'prestador';
+        return rolItem === rol;
+      });
 
-    delPrestador.sort((a, b) => {
+    delUsuario.sort((a, b) => {
       const cmpFecha = String(b.creada || '').localeCompare(
         String(a.creada || ''),
       );
@@ -190,7 +248,7 @@ class AlmacenFirestore {
       return String(b.id || '').localeCompare(String(a.id || ''));
     });
 
-    let filtrados = delPrestador;
+    let filtrados = delUsuario;
     if (cursor) {
       const [cursorFecha, cursorId] = String(cursor).split('|');
       filtrados = delPrestador.filter(
@@ -267,38 +325,62 @@ class AlmacenFirestore {
       return true;
     });
 
-    const campoOrden =
-      orden === 'fecha_servicio' ? 'fechaServicio' : 'creada';
-
     coincidencias.sort((a, b) => {
-      if (orden === 'fecha_servicio') {
-        const cmp = String(a.fechaServicio || '').localeCompare(
-          String(b.fechaServicio || ''),
-        );
+      if (orden === 'mayor_monto') {
+        const cmp =
+          (Number(b.montoCentavos) || 0) - (Number(a.montoCentavos) || 0);
         if (cmp !== 0) return cmp;
-        return String(a.id || '').localeCompare(String(b.id || ''));
+        return compararTextoExacto(b.id, a.id);
       }
 
-      const cmp = String(b.creada || '').localeCompare(
-        String(a.creada || ''),
-      );
+      if (orden === 'menor_monto') {
+        const cmp =
+          (Number(a.montoCentavos) || 0) - (Number(b.montoCentavos) || 0);
+        if (cmp !== 0) return cmp;
+        return compararTextoExacto(a.id, b.id);
+      }
+
+      if (orden === 'fecha_servicio') {
+        const cmp = compararTextoExacto(a.fechaServicio, b.fechaServicio);
+        if (cmp !== 0) return cmp;
+        return compararTextoExacto(a.id, b.id);
+      }
+
+      const cmp = compararTextoExacto(b.creada, a.creada);
       if (cmp !== 0) return cmp;
-      return String(b.id || '').localeCompare(String(a.id || ''));
+      return compararTextoExacto(b.id, a.id);
     });
 
     const filtradosCursor =
-      cursorOrden && cursorId
+      cursorOrden != null && cursorId
         ? coincidencias.filter((item) => {
-            const valorOrden = String(item[campoOrden] || '');
             const valorId = String(item.id || '');
 
+            if (orden === 'mayor_monto') {
+              const monto = Number(item.montoCentavos) || 0;
+              return (
+                monto < Number(cursorOrden) ||
+                (monto === Number(cursorOrden) && valorId < cursorId)
+              );
+            }
+
+            if (orden === 'menor_monto') {
+              const monto = Number(item.montoCentavos) || 0;
+              return (
+                monto > Number(cursorOrden) ||
+                (monto === Number(cursorOrden) && valorId > cursorId)
+              );
+            }
+
             if (orden === 'fecha_servicio') {
+              const valorOrden = String(item.fechaServicio || '');
               return (
                 valorOrden > cursorOrden ||
                 (valorOrden === cursorOrden && valorId > cursorId)
               );
             }
 
+            const valorOrden = String(item.creada || '');
             return (
               valorOrden < cursorOrden ||
               (valorOrden === cursorOrden && valorId < cursorId)
@@ -309,15 +391,65 @@ class AlmacenFirestore {
     const datos = filtradosCursor.slice(0, limite);
     const ultimo = datos.at(-1);
 
+    const valorCursor = ultimo
+      ? orden === 'mayor_monto' || orden === 'menor_monto'
+        ? String(Number(ultimo.montoCentavos) || 0)
+        : orden === 'fecha_servicio'
+          ? String(ultimo.fechaServicio || '')
+          : String(ultimo.creada || '')
+      : null;
+
     return {
       datos,
       siguienteCursor:
         filtradosCursor.length > limite &&
         datos.length === limite &&
         ultimo
-          ? `${ultimo[campoOrden]}|${ultimo.id}`
+          ? `${valorCursor}|${ultimo.id}`
           : null,
     };
+  }
+
+  /**
+   * Consulta solicitudes publicadas aplicando filtros selectivos en Firestore
+   * cuando existen índices compuestos, con respaldo seguro si aún no están desplegados.
+   * Evita descargar toda la colección sin acotar.
+   */
+  async listSolicitudesPublicadas({
+    ciudadNormalizada,
+    categoria,
+    limiteConsulta = 500,
+  } = {}) {
+    let consulta = this.db
+      .collection('solicitudes')
+      .where('estado', '==', 'Publicada');
+
+    if (ciudadNormalizada) {
+      consulta = consulta.where('ciudadNormalizada', '==', ciudadNormalizada);
+    }
+
+    if (categoria) {
+      consulta = consulta.where('categoria', '==', categoria);
+    }
+
+    let instantanea;
+    try {
+      instantanea = await consulta.limit(limiteConsulta).get();
+    } catch (error) {
+      // Si faltan índices compuestos (code 9 FAILED_PRECONDITION), consulta solo por estado.
+      instantanea = await this.db
+        .collection('solicitudes')
+        .where('estado', '==', 'Publicada')
+        .limit(limiteConsulta)
+        .get();
+    }
+
+    const datos = instantanea.docs.map((doc) => ({
+      ...normalizarValorFirestore(doc.data()),
+      id: doc.id,
+    }));
+
+    return { datos, siguienteCursor: null };
   }
 
   atomic(operacion) {
