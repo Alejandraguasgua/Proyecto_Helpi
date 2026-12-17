@@ -36,6 +36,8 @@ import '../../administrador/presentacion/pantalla_admin.dart';
 import '../../proveedor/presentacion/pantalla_solicitud_proveedor.dart';
 import '../../billetera/datos/repositorio_billetera.dart';
 import '../../billetera/presentacion/pantalla_billetera.dart';
+import '../../chat/datos/repositorio_chat.dart';
+import '../../chat/presentacion/pantalla_mis_chats.dart';
 
 import '../../../nucleo/servicios/catalogo_categorias.dart';
 import '../../soporte/presentacion/dialogo_verificar_telefono.dart';
@@ -76,6 +78,9 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
 
   /// Número de la campanita; se actualiza cada 30 segundos.
   int _notificacionesSinLeer = 0;
+
+  /// Mensajes de chat sin leer (botón de mensajes de la barra superior).
+  int _chatsSinLeer = 0;
 
   /// Saldo disponible que se muestra arriba en el rol de prestador.
   int? _saldoCentavos;
@@ -164,17 +169,20 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
     if (Firebase.apps.isEmpty) return;
 
     _actualizarNotificacionesSinLeer();
+    _actualizarChatsSinLeer();
     _actualizarSaldo();
     _subPush?.cancel();
     _subPush = ServicioNotificaciones.eventosActualizacion.listen((_) {
       if (mounted) {
         _actualizarNotificacionesSinLeer();
+        _actualizarChatsSinLeer();
       }
     });
     _temporizadorNotificaciones = Timer.periodic(
       const Duration(seconds: 30),
       (_) {
         _actualizarNotificacionesSinLeer();
+        _actualizarChatsSinLeer();
         _actualizarSaldo();
       },
     );
@@ -193,6 +201,26 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
     } catch (_) {
       // Sin conexión: se deja el valor anterior.
     }
+  }
+
+  Future<void> _actualizarChatsSinLeer() async {
+    if (Firebase.apps.isEmpty) return;
+
+    try {
+      final resultado = await RepositorioChat().misChats(silenciosa: true);
+      if (mounted && resultado.totalNoLeidos != _chatsSinLeer) {
+        setState(() => _chatsSinLeer = resultado.totalNoLeidos);
+      }
+    } catch (_) {
+      // Sin conexión: se deja el número anterior.
+    }
+  }
+
+  Future<void> _abrirChats() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(builder: (_) => const PantallaMisChats()),
+    );
+    _actualizarChatsSinLeer();
   }
 
   Future<void> _abrirSaldo() async {
@@ -1097,6 +1125,8 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
               notificacionesSinLeer: _notificacionesSinLeer,
               saldoCentavos: _saldoCentavos,
               alAbrirSaldo: _abrirSaldo,
+              chatsSinLeer: _chatsSinLeer,
+              alAbrirChats: Firebase.apps.isEmpty ? null : _abrirChats,
               alCambiarSeccion: _seleccionarSeccion,
               alCambiarRol: _cambiarRol,
               alCambiarUbicacion: _cambiarUbicacion,

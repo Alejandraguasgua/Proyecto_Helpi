@@ -322,6 +322,9 @@ const MOTIVOS_RECLAMO_VALIDOS = Object.freeze([
 
 const SET_MOTIVOS_RECLAMO_VALIDOS = new Set(MOTIVOS_RECLAMO_VALIDOS);
 const ESTADOS_RECLAMO = new Set(['abierto', 'resuelto', 'rechazado']);
+/** Estados en los que se puede escribir en el chat (después solo se puede leer). */
+const ESTADOS_CHAT_ABIERTO = new Set(['Aceptada', 'En Proceso']);
+const MAXIMO_MENSAJES_CHAT = 300;
 const ESTADOS_RECLAMO_CERRADO = new Set(['resuelto', 'rechazado']);
 const ESTADOS_SERVICIO_RECLAMABLES = new Set([
   'Aceptada',
@@ -4105,6 +4108,215 @@ class ServicioHelpi {
   }
 
   // ---------------------------------------------------------------------------
+  // Chat entre solicitante y prestador
+  //
+  // Un chat por servicio y por prestador: chats/{solicitudId}_{prestadorUid}.
+  // Así, si el servicio se republica y lo toma otro prestador, empieza un chat
+  // nuevo y el anterior no se mezcla. Se guardan los últimos 300 mensajes.
+  // ---------------------------------------------------------------------------
+
+  /** Valida que el usuario participe en el servicio y devuelve el contexto del chat. */
+  async contextoChat(uid, solicitudId) {
+    await this.perfil(uid);
+
+    const solicitud = await this.almacen.get(`solicitudes/${solicitudId}`);
+    exigir(solicitud, 'La solicitud no existe.', 404);
+
+    const esSolicitante = solicitud.solicitanteUid === uid;
+    const esPrestador = Boolean(solicitud.prestadorUid) && solicitud.prestadorUid === uid;
+    exigir(esSolicitante || esPrestador, 'No participas en este servicio.', 403);
+
+    exigir(
+      Boolean(solicitud.prestadorUid),
+      'El chat se habilita cuando un prestador acepta la solicitud.',
+      409,
+    );
+
+    return {
+      solicitud,
+      chatId: `${solicitud.id ?? solicitudId}_${solicitud.prestadorUid}`,
+      otroUid: esSolicitante ? solicitud.prestadorUid : solicitud.solicitanteUid,
+      puedeEscribir: ESTADOS_CHAT_ABIERTO.has(solicitud.estado),
+    };
+  }
+
+  async obtenerChat(uid, solicitudId, consulta = {}) {
+    const contexto = await this.contextoChat(uid, solicitudId);
+    const chat = (await this.almacen.get(`chats/${contexto.chatId}`)) ?? {};
+    const mensajes = Array.isArray(chat.mensajes) ? chat.mensajes : [];
+
+    // Para consultar cada pocos segundos: solo los mensajes nuevos.
+    const desde = String(consulta.desde ?? '').trim();
+    const fechaDesde = desde ? new Date(desde) : null;
+    const nuevos =
+      fechaDesde && !Number.isNaN(fechaDesde.getTime())
+        ? mensajes.filter((m) => new Date(m.creadoEn) > fechaDesde)
+        : mensajes;
+
+    const datos = {
+      solicitudId: contexto.solicitud.id ?? solicitudId,
+      titulo: contexto.solicitud.titulo ?? 'Servicio',
+      estado: contexto.solicitud.estado,
+      puedeEscribir: contexto.puedeEscribir,
+      otroUid: contexto.otroUid,
+      noLeidos: chat.noLeidos?.[uid] ?? 0,
+      mensajes: nuevos,
+    };
+
+    if (!fechaDesde) {
+      const otro = await this.almacen.get(`usuarios/${contexto.otroUid}`);
+      datos.otroNombre = otro?.nombre ?? 'Usuario de Helpi';
+      datos.otroFoto = otro?.fotoUrl ?? otro?.foto ?? null;
+    }
+
+    return { datos };
+  }
+
+  async enviarMensajeChat(uid, solicitudId, datos = {}) {
+    const contenido = texto(datos.texto, 'El mensaje', 1, 1000);
+    const contexto = await this.contextoChat(uid, solicitudId);
+
+    exigir(
+      contexto.puedeEscribir,
+      contexto.solicitud.estado === 'Cancelada'
+        ? 'El chat está cerrado porque el servicio se canceló.'
+        : 'El chat está cerrado porque el servicio ya terminó.',
+      409,
+    );
+
+    const [bloqueoMio, bloqueoDelOtro] = await Promise.all([
+      this.almacen.get(`bloqueos/${uid}_${contexto.otroUid}`),
+      this.almacen.get(`bloqueos/${contexto.otroUid}_${uid}`),
+    ]);
+    exigir(
+      !bloqueoMio && !bloqueoDelOtro,
+      'No puedes enviar mensajes porque uno de los dos bloqueó al otro.',
+      403,
+    );
+
+    const ahora = this.reloj();
+    const ahoraIso = ahora.toISOString();
+    const mensaje = {
+      id: `msg_${randomUUID()}`,
+      autorUid: uid,
+      texto: contenido,
+      creadoEn: ahoraIso,
+    };
+
+    let estabaAlDia = false;
+
+    await this.almacen.atomic(async (t) => {
+      const chat = (await t.get(`chats/${contexto.chatId}`)) ?? {};
+      const mensajes = Array.isArray(chat.mensajes) ? chat.mensajes : [];
+
+      // Antispam: máximo 10 mensajes en 20 segundos por persona.
+      const recientes = mensajes.filter(
+        (m) =>
+          m.autorUid === uid &&
+          ahora.getTime() - new Date(m.creadoEn).getTime() < 20000,
+      );
+      exigir(recientes.length < 10, 'Estás enviando mensajes muy rápido. Espera unos segundos.', 429);
+
+      const noLeidos = { ...(chat.noLeidos ?? {}) };
+      estabaAlDia = !(noLeidos[contexto.otroUid] > 0);
+      noLeidos[contexto.otroUid] = (noLeidos[contexto.otroUid] ?? 0) + 1;
+      noLeidos[uid] = 0;
+
+      t.set(`chats/${contexto.chatId}`, {
+        id: contexto.chatId,
+        solicitudId: contexto.solicitud.id ?? solicitudId,
+        titulo: contexto.solicitud.titulo ?? 'Servicio',
+        solicitanteUid: contexto.solicitud.solicitanteUid,
+        prestadorUid: contexto.solicitud.prestadorUid,
+        creadoEn: chat.creadoEn ?? ahoraIso,
+        actualizadoEn: ahoraIso,
+        totalMensajes: (chat.totalMensajes ?? mensajes.length) + 1,
+        mensajes: [...mensajes, mensaje].slice(-MAXIMO_MENSAJES_CHAT),
+        noLeidos,
+        ultimoMensaje: {
+          texto: contenido.slice(0, 120),
+          autorUid: uid,
+          creadoEn: ahoraIso,
+        },
+      });
+    });
+
+    // Un aviso (y push) por tanda: solo si el otro tenía todo leído.
+    if (estabaAlDia) {
+      const autor = await this.almacen.get(`usuarios/${uid}`);
+      await this.notificar(
+        contexto.otroUid,
+        'mensaje_chat',
+        `Mensaje de ${autor?.nombre ?? 'tu contraparte'}`,
+        contenido.length > 100 ? `${contenido.slice(0, 100)}…` : contenido,
+        {
+          solicitudId: contexto.solicitud.id ?? solicitudId,
+          servicioTitulo: contexto.solicitud.titulo ?? null,
+        },
+      );
+    }
+
+    return { datos: mensaje };
+  }
+
+  async marcarChatLeido(uid, solicitudId) {
+    const contexto = await this.contextoChat(uid, solicitudId);
+
+    await this.almacen.atomic(async (t) => {
+      const chat = await t.get(`chats/${contexto.chatId}`);
+      if (!chat || !(chat.noLeidos?.[uid] > 0)) return;
+      t.set(`chats/${contexto.chatId}`, {
+        ...chat,
+        noLeidos: { ...chat.noLeidos, [uid]: 0 },
+      });
+    });
+
+    return { correcto: true };
+  }
+
+  /** Conversaciones del usuario, la más reciente primero. */
+  async misChats(uid) {
+    await this.perfil(uid);
+
+    const [comoSolicitante, comoPrestador] = await Promise.all([
+      this.listarTodo('chats', 'solicitanteUid', uid),
+      this.listarTodo('chats', 'prestadorUid', uid),
+    ]);
+
+    const vistos = new Set();
+    const chats = [...comoSolicitante, ...comoPrestador]
+      .filter((c) => c.id && !vistos.has(c.id) && vistos.add(c.id))
+      .sort((a, b) => String(b.actualizadoEn ?? '').localeCompare(String(a.actualizadoEn ?? '')));
+
+    const nombres = new Map();
+    for (const chat of chats) {
+      const otro = chat.solicitanteUid === uid ? chat.prestadorUid : chat.solicitanteUid;
+      if (otro && !nombres.has(otro)) {
+        nombres.set(otro, (await this.almacen.get(`usuarios/${otro}`))?.nombre ?? 'Usuario de Helpi');
+      }
+    }
+
+    const datos = chats.map((chat) => {
+      const otroUid = chat.solicitanteUid === uid ? chat.prestadorUid : chat.solicitanteUid;
+      return {
+        solicitudId: chat.solicitudId,
+        titulo: chat.titulo ?? 'Servicio',
+        otroUid,
+        otroNombre: nombres.get(otroUid) ?? 'Usuario de Helpi',
+        miRol: chat.solicitanteUid === uid ? 'solicitante' : 'prestador',
+        ultimoMensaje: chat.ultimoMensaje ?? null,
+        noLeidos: chat.noLeidos?.[uid] ?? 0,
+        actualizadoEn: chat.actualizadoEn ?? null,
+      };
+    });
+
+    return {
+      datos,
+      totalNoLeidos: datos.reduce((suma, c) => suma + (c.noLeidos || 0), 0),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
   // Ayuda y soporte
   // ---------------------------------------------------------------------------
 
@@ -4341,7 +4553,7 @@ class ServicioHelpi {
   ) {
     exigir(
       pasarela,
-      'Los pagos no están configurados en el servidor. Pon PAGOS_MODO=prueba en el .env para usar tarjetas de prueba, o configura PAYPHONE_TOKEN y PAYPHONE_STORE_ID.',
+      'Los pagos no están configurados en el servidor. En el .env pon PAGOS_MODO=prueba (tarjetas de prueba) o PAGOS_MODO=stripe con STRIPE_SECRET_KEY=sk_test_...',
       503,
     );
     exigir(
@@ -4392,9 +4604,16 @@ class ServicioHelpi {
    */
   async confirmarRecargaPayphone(idTransaccion, clientTransactionId, pasarela) {
     const id = String(clientTransactionId || '').trim();
-    const transaccion = Number(idTransaccion);
+    // Payphone y la pasarela de prueba usan ids numéricos; Stripe usa texto
+    // (cs_test_...). Cada pasarela puede indicar qué ids acepta.
+    const texto = String(idTransaccion ?? '').trim();
+    const idValido =
+      typeof pasarela?.idTransaccionValido === 'function'
+        ? pasarela.idTransaccionValido(texto)
+        : /^[1-9][0-9]{0,15}$/.test(texto);
+    const transaccion = /^[0-9]+$/.test(texto) ? Number(texto) : texto;
 
-    if (!pasarela || !id || !Number.isInteger(transaccion) || transaccion <= 0) {
+    if (!pasarela || !id || !idValido) {
       return { acreditada: false, motivo: 'datos_invalidos' };
     }
 
@@ -4423,7 +4642,7 @@ class ServicioHelpi {
     const monto = Number(respuesta.amount);
     exigir(
       Number.isInteger(monto) && monto > 0,
-      'Payphone devolvió un monto no válido.',
+      'La pasarela de pago devolvió un monto no válido.',
       502,
     );
 
@@ -4782,6 +5001,8 @@ class ServicioHelpi {
     // 6. Todo lo demás que lleva su uid.
     await borrarDe('reportes', 'destinoUid');
     await borrarDe('notificaciones', 'uid');
+    await borrarDe('chats', 'solicitanteUid');
+    await borrarDe('chats', 'prestadorUid');
     await borrarDe('dispositivos', 'uid');
     await borrarDe('bloqueos', 'uid');
     await borrarDe('bloqueos', 'destino');

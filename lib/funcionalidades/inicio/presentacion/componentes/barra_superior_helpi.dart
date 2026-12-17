@@ -25,6 +25,8 @@ class BarraSuperiorHelpi extends StatelessWidget {
     this.saldoCentavos,
     this.alAbrirSaldo,
     this.compactoUbicacion = false,
+    this.chatsSinLeer = 0,
+    this.alAbrirChats,
   });
 
   final int seccion;
@@ -51,6 +53,12 @@ class BarraSuperiorHelpi extends StatelessWidget {
   /// Conservado por compatibilidad; el rol Prestador siempre compacta la ubicación
   /// a un icono en la cabecera.
   final bool compactoUbicacion;
+
+  /// Mensajes de chat sin leer (se muestra un número rojo sobre el botón).
+  final int chatsSinLeer;
+
+  /// Abre la lista de conversaciones. Si es null, el botón no se muestra.
+  final VoidCallback? alAbrirChats;
 
   String get _textoUbicacionSolicitante {
     final c = ciudad.trim();
@@ -182,6 +190,14 @@ class BarraSuperiorHelpi extends StatelessWidget {
                           ),
                           SizedBox(width: sep),
                         ],
+                        if (alAbrirChats != null) ...[
+                          _BotonMensajes(
+                            sinLeer: chatsSinLeer,
+                            tamano: tamanoControl,
+                            alTocar: alAbrirChats!,
+                          ),
+                          SizedBox(width: sep),
+                        ],
                         _AvatarUsuarioCabecera(
                           foto: foto,
                           nombre: nombreLimpio,
@@ -206,6 +222,82 @@ class BarraSuperiorHelpi extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+/// Botón redondo de mensajes con el número de no leídos.
+class _BotonMensajes extends StatelessWidget {
+  const _BotonMensajes({
+    required this.sinLeer,
+    required this.tamano,
+    required this.alTocar,
+  });
+
+  final int sinLeer;
+  final double tamano;
+  final VoidCallback alTocar;
+
+  @override
+  Widget build(BuildContext context) {
+    final texto = sinLeer > 99 ? '99+' : '$sinLeer';
+
+    return Semantics(
+      button: true,
+      label: sinLeer > 0 ? 'Mensajes, $texto sin leer' : 'Mensajes',
+      child: Tooltip(
+        message: 'Mensajes',
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Material(
+              color: ColoresApp.fondoGeneral,
+              shape: const CircleBorder(
+                side: BorderSide(color: ColoresApp.bordeSuave),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                key: const Key('boton_mensajes_superior'),
+                onTap: alTocar,
+                child: SizedBox(
+                  width: tamano,
+                  height: tamano,
+                  child: const Icon(
+                    Icons.chat_bubble_outline_rounded,
+                    size: 20,
+                    color: ColoresApp.azulMarino,
+                  ),
+                ),
+              ),
+            ),
+            if (sinLeer > 0)
+              Positioned(
+                right: -4,
+                top: -4,
+                child: IgnorePointer(
+                  child: Container(
+                    constraints: const BoxConstraints(minWidth: 18),
+                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                    decoration: BoxDecoration(
+                      color: ColoresApp.coral,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: ColoresApp.blanco, width: 1.5),
+                    ),
+                    child: Text(
+                      texto,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }

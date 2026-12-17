@@ -28,8 +28,23 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
 
   Map<String, dynamic>? _datos;
 
-  /// 'prueba' (tarjetas de prueba, sin dinero real), 'payphone' o null.
-  bool get _modoPrueba => _datos?['modoPago'] == 'prueba';
+  /// 'prueba' (página propia), 'stripe' (Stripe de prueba), 'payphone' o null.
+  String? get _modoPago => _datos?['modoPago'] as String?;
+
+  String get _textoPago => switch (_modoPago) {
+    'prueba' =>
+      'Modo de prueba: no se cobra dinero real. Usa la tarjeta '
+          '4111 1111 1111 1111, cualquier fecha futura y cualquier '
+          'CVV. Al terminar vuelves a Helpi y tu saldo se actualiza solo.',
+    'stripe' =>
+      'Pago de prueba con Stripe: no se cobra dinero real. Usa la tarjeta '
+          '4242 4242 4242 4242, cualquier fecha futura y cualquier CVC. '
+          'Al terminar vuelves a Helpi y tu saldo se actualiza solo.',
+    _ =>
+      'El pago se hace en la página segura de Payphone con tarjeta '
+          'Visa o Mastercard, o con tu saldo Payphone. Al terminar vuelves '
+          'a Helpi y tu saldo se actualiza solo.',
+  };
   Object? _error;
   bool _cargando = true;
   bool _pagando = false;
@@ -395,13 +410,7 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
           ),
           const SizedBox(height: 8),
           Text(
-            _modoPrueba
-                ? 'Modo de prueba: no se cobra dinero real. Usa la tarjeta '
-                      '4111 1111 1111 1111, cualquier fecha futura y cualquier '
-                      'CVV. Al terminar vuelves a Helpi y tu saldo se actualiza solo.'
-                : 'El pago se hace en la página segura de Payphone con tarjeta '
-                      'Visa o Mastercard, o con tu saldo Payphone. Al terminar vuelves '
-                      'a Helpi y tu saldo se actualiza solo.',
+            _textoPago,
             style: const TextStyle(fontSize: 12, color: ColoresApp.grisOscuro),
           ),
         ],

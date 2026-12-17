@@ -16,12 +16,18 @@ const {
 const integraciones = require('./integraciones');
 const { crearPasarelaPayphone } = require('./pagos_payphone');
 const { crearPasarelaPrueba } = require('./pagos_prueba');
+const { crearPasarelaStripe } = require('./pagos_stripe');
 
-/** PAGOS_MODO=prueba usa tarjetas de prueba; si no, Payphone (si está configurado). */
+/**
+ * PAGOS_MODO en el .env:
+ *   prueba  → página de pago propia con tarjetas de prueba
+ *   stripe  → Stripe en modo de prueba (STRIPE_SECRET_KEY=sk_test_...)
+ *   (vacío) → Payphone, si PAYPHONE_TOKEN y PAYPHONE_STORE_ID están configurados
+ */
 function elegirPasarela() {
-  if (String(process.env.PAGOS_MODO || '').trim().toLowerCase() === 'prueba') {
-    return crearPasarelaPrueba();
-  }
+  const modo = String(process.env.PAGOS_MODO || '').trim().toLowerCase();
+  if (modo === 'prueba') return crearPasarelaPrueba();
+  if (modo === 'stripe') return crearPasarelaStripe();
   return crearPasarelaPayphone();
 }
 const { crearCorreo, crearSms } = require('./mensajeria');
@@ -123,7 +129,7 @@ function crearAplicacion({
 
       return respuesta.redirect(`${app}/?recarga=${estado}`);
     } catch (error) {
-      console.error('Error confirmando el pago de Payphone:', error.message);
+      console.error('Error confirmando el pago:', error.message);
       return respuesta.redirect(`${app}/?recarga=error`);
     }
   });
@@ -557,7 +563,7 @@ function crearAplicacion({
 
   registrarRuta('get', '/billetera', async (solicitud) => ({
     ...(await servicio.obtenerBilletera(solicitud.usuario.uid)),
-    // 'prueba' | 'payphone' | null (sin pagos configurados)
+    // 'prueba' | 'stripe' | 'payphone' | null (sin pagos configurados)
     modoPago: pasarela ? (pasarela.modo ?? 'payphone') : null,
   }));
 
@@ -956,6 +962,39 @@ function crearAplicacion({
         solicitud.body,
       ),
     201,
+  );
+
+  // --- Chat entre solicitante y prestador ---
+
+  registrarRuta('get', '/chats', (solicitud) =>
+    servicio.misChats(solicitud.usuario.uid),
+  );
+
+  registrarRuta('get', '/solicitudes/:id/chat', (solicitud) =>
+    servicio.obtenerChat(
+      solicitud.usuario.uid,
+      identificador(solicitud),
+      solicitud.query,
+    ),
+  );
+
+  registrarRuta(
+    'post',
+    '/solicitudes/:id/chat',
+    (solicitud) =>
+      servicio.enviarMensajeChat(
+        solicitud.usuario.uid,
+        identificador(solicitud),
+        solicitud.body,
+      ),
+    201,
+  );
+
+  registrarRuta('post', '/solicitudes/:id/chat/leido', (solicitud) =>
+    servicio.marcarChatLeido(
+      solicitud.usuario.uid,
+      identificador(solicitud),
+    ),
   );
 
   registrarRuta('get', '/solicitudes/:id/reclamos', (solicitud) =>

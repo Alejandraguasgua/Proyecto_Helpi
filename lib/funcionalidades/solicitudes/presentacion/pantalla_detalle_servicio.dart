@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../../../nucleo/componentes/componentes_helpi.dart';
 import '../../../nucleo/servicios/rutas_mapa.dart';
 import '../../../nucleo/tema/colores_app.dart';
+import '../../chat/presentacion/pantalla_chat.dart';
 import '../../inicio/presentacion/pantalla_perfil_prestador.dart';
 import '../datos/repositorio_solicitudes.dart';
 import 'componentes/panel_calificacion_mutua.dart';
@@ -127,6 +128,22 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
         });
       }
     }
+  }
+
+  Future<void> _abrirChat(
+    Map<String, dynamic> servicio,
+    bool esSolicitante,
+  ) async {
+    final perfil = esSolicitante ? _perfilPrestador : _perfilSolicitante;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => PantallaChat(
+          solicitudId: widget.id,
+          tituloServicio: servicio['titulo']?.toString(),
+          nombreContraparte: perfil?['nombre']?.toString(),
+        ),
+      ),
+    );
   }
 
   Future<void> _editarSolicitud() async {
@@ -1150,6 +1167,28 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
             perfil: _perfilPrestador,
             esTuUsuario: esPrestador,
           ),
+
+          // Chat con la contraparte (cuando ya hay prestador asignado).
+          if (esParticipante &&
+              (servicio['prestadorUid']?.toString().isNotEmpty ?? false) &&
+              estado != 'Publicada') ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                key: const Key('boton_abrir_chat'),
+                onPressed: () => _abrirChat(servicio, esSolicitante),
+                icon: const Icon(Icons.chat_bubble_outline_rounded),
+                label: Text(
+                  ['Aceptada', 'En Proceso'].contains(estado)
+                      ? (esSolicitante
+                            ? 'Escribir al prestador'
+                            : 'Escribir al solicitante')
+                      : 'Ver mensajes del servicio',
+                ),
+              ),
+            ),
+          ],
 
           const SizedBox(height: 22),
           const Divider(height: 1, color: Color(0xFFE2E8F0)),

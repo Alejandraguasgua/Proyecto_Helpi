@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../funcionalidades/chat/presentacion/pantalla_chat.dart';
 import '../../funcionalidades/inicio/presentacion/pantalla_perfil_prestador.dart';
 import '../../funcionalidades/notificaciones/datos/repositorio_notificaciones.dart';
 import '../../funcionalidades/solicitudes/datos/repositorio_solicitudes.dart';
@@ -62,6 +63,8 @@ class NavegacionNotificaciones {
         return Icons.star_outline_rounded;
       case 'recordatorio_finalizacion':
         return Icons.schedule_outlined;
+      case 'mensaje_chat':
+        return Icons.chat_bubble_outline_rounded;
       case 'aviso_admin':
       case 'cuenta_suspendida':
       case 'cuenta_reactivada':
@@ -95,6 +98,8 @@ class NavegacionNotificaciones {
         return 'Recibiste una nueva calificación';
       case 'aviso_admin':
         return 'Aviso de Helpi';
+      case 'mensaje_chat':
+        return 'Nuevo mensaje';
       default:
         return 'Aviso del servicio';
     }
@@ -192,6 +197,19 @@ class NavegacionNotificaciones {
           'Esta notificación no tiene un servicio válido relacionado.',
         );
         return ResultadoNavegacionNotificacion.recursoNoDisponible;
+      }
+
+      // Mensaje de chat: abre la conversación directamente.
+      if (tipo == 'mensaje_chat') {
+        await Navigator.of(context).push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => PantallaChat(
+              solicitudId: solicitudId,
+              tituloServicio: datos['servicioTitulo']?.toString(),
+            ),
+          ),
+        );
+        return ResultadoNavegacionNotificacion.navegado;
       }
 
       // 3. Verificar estado actualizado del recurso en backend antes de abrirlo.

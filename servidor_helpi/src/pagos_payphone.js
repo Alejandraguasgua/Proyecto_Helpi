@@ -96,7 +96,8 @@ function crearPasarelaPayphone() {
     // Devuelve transactionStatus ('Approved' | 'Canceled'), statusCode (3 | 2),
     // amount, clientTransactionId, cardBrand, lastDigits, authorizationCode...
     confirmar(id, clientTxId) {
-      return llamar('/api/button/V2/Confirm', { id, clientTxId });
+      // Payphone usa ids numéricos.
+      return llamar('/api/button/V2/Confirm', { id: Number(id), clientTxId });
     },
   };
 }
