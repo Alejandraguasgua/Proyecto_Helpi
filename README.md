@@ -20,12 +20,13 @@ Ejecuta `flutter doctor -v` y `flutter devices` para revisar el equipo.
 
 ## Clonación e instalación
 
-Usa una carpeta vacía para conservar la estructura de recuperación. Los comandos siguientes usan PowerShell.
+La rama oficial de integración y despliegue en Render es `master`. La rama `feature/mejoras-prestador` se conserva para desarrollo y respaldo. Usa una carpeta vacía para conservar la estructura de recuperación. Los comandos siguientes usan PowerShell.
 
 ```powershell
-git clone --branch feature/mejoras-prestador https://github.com/Alejandraguasgua/Proyecto_Helpi.git aplicacion_helpi
+git clone --branch master https://github.com/Alejandraguasgua/Proyecto_Helpi.git aplicacion_helpi
 Set-Location aplicacion_helpi
 git branch --show-current
+git rev-parse HEAD
 flutter pub get
 Push-Location servidor_helpi
 npm ci
@@ -126,4 +127,4 @@ La salida web queda en `build/web/` y el APK de depuración en `build/app/output
 | Sin mapa, GPS o recorrido | Revisa el token público, permisos, HTTPS o localhost, zona confirmada por cuenta y disponibilidad de OSRM. Una ruta ausente no genera tiempos inventados. |
 | Error de restauración | Verifica SHA-256, contraseña y destino. Conserva los originales y prueba en una carpeta vacía. |
 
-Consulta la [guía de despliegue en Render](GUIA_DESPLIEGUE_RENDER.md) antes de cambiar el servicio remoto.
+Para desplegar la API desde `master`, configura un servicio Node con directorio raíz `servidor_helpi`, compilación `npm ci` e inicio `npm start`. Consulta la [guía de despliegue en Render](GUIA_DESPLIEGUE_RENDER.md) y verifica el commit activo antes de cambiar el servicio remoto.

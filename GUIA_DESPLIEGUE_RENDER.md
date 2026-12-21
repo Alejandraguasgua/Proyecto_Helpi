@@ -7,8 +7,8 @@ Esta guía se aplica al servicio web Node.js. El frontend Flutter se compila y p
 | Campo | Valor |
 | --- | --- |
 | Repositorio | `Alejandraguasgua/Proyecto_Helpi` |
-| Rama recomendada para la revisión | `feature/mejoras-prestador` |
-| Runtime | Node |
+| Branch oficial de despliegue | `master` |
+| Language | Node |
 | Root Directory | `servidor_helpi` |
 | Build Command | `npm ci` |
 | Start Command | `npm start` |
@@ -58,7 +58,7 @@ El token público de Mapbox, las configuraciones públicas de Firebase y VAPID c
 ## Verificación y recuperación
 
 - Antes de desplegar, revisa el resultado de `npm audit`, decide las correcciones con el responsable y ejecuta `npm ci` y `node --test test/*.test.js` en el directorio del servicio.
-- Compara el SHA del despliegue en Render con el de la rama elegida. Si el despliegue falla, conserva los registros sin secretos y vuelve al último despliegue verificado con su configuración correspondiente.
+- Ejecuta `git fetch origin` y `git rev-parse origin/master` antes de desplegar. Registra ese SHA y compáralo con el que muestra Render al terminar. Si el despliegue falla, conserva los registros sin secretos y vuelve al último despliegue verificado con su configuración correspondiente.
 - Ejecuta `Invoke-RestMethod https://servidor-helpi.onrender.com/api/estado`. La respuesta confirma que la API atiende solicitudes. No demuestra conectividad con Firestore ni identifica la revisión desplegada.
 - Con cuentas de prueba comprueba acceso autenticado a perfil, servicios, chat, notificaciones y billetera. Verifica `GET /api/ruta`, búsqueda de direcciones, CORS desde el dominio autorizado y las recargas de prueba. Revisa la entrega de webhooks y los registros del servicio.
 - En el código recibido ya existen dos registros de `GET /api/admin/estadisticas` con respuestas diferentes. El primero responde antes que el segundo. Verifica el panel antes de coordinar cambios en ese contrato.
