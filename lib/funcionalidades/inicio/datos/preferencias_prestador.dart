@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../../../nucleo/servicios/coordenadas.dart';
 
 /// Persistencia local de preferencias de búsqueda del prestador,
 /// aislada estrictamente por `uid` para evitar compartir configuración
@@ -8,6 +11,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 class PreferenciasPrestador {
   PreferenciasPrestador({Future<SharedPreferences> Function()? proveedor})
     : _proveedor = proveedor ?? SharedPreferences.getInstance;
+
+  static final _cambios = StreamController<String>.broadcast();
+  static Stream<String> get cambiosUbicacion => _cambios.stream;
 
   static const List<int> radiosDisponibles = <int>[2, 5, 10, 25, 50, 100];
   static const int radioPorDefecto = 5;
@@ -68,7 +74,7 @@ class PreferenciasPrestador {
       if (raw == null || raw.isEmpty) return null;
 
       final decodificado = jsonDecode(raw);
-      if (decodificado is Map) {
+      if (decodificado is Map && puntoUbicacion(decodificado) != null) {
         return Map<String, dynamic>.from(decodificado);
       }
     } catch (_) {
@@ -83,11 +89,13 @@ class PreferenciasPrestador {
     Map<String, String> ubicacion,
   ) async {
     final id = uid?.trim() ?? '';
-    if (id.isEmpty) return;
+    if (id.isEmpty || puntoUbicacion(ubicacion) == null) return;
 
     try {
       final prefs = await _proveedor();
-      await prefs.setString(claveUbicacion(id), jsonEncode(ubicacion));
+      if (await prefs.setString(claveUbicacion(id), jsonEncode(ubicacion))) {
+        _cambios.add(id);
+      }
     } catch (_) {
       // Silencioso si no hay soporte de almacenamiento local.
     }

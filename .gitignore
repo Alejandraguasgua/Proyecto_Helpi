@@ -18,10 +18,9 @@ migrate_working_dir/
 *.iws
 .idea/
 
-# The .vscode folder contains launch configuration and tasks you configure in
-# VS Code which you may wish to be included in version control, so this line
-# is commented out by default.
-#.vscode/
+# Mantener solo el lanzador compartido del equipo.
+.vscode/*
+!.vscode/launch.json
 
 # Flutter/Dart/Pub related
 **/doc/api/
@@ -69,3 +68,28 @@ key.properties
 lib.zip
 
 /android/build/
+
+# Copias locales, material de firma y archivos privados
+*.enc
+*.pfx
+*.p12
+*.der
+*.bak
+*.tmp
+*.patch
+*.zip
+*.apk
+*.aab
+*.bundle
+RESPALDOS_HELPI/
+respaldo*/
+firebase-admin*.json
+**/.gradle/
+**/build/
+
+# Solo se publican las herramientas de recuperación.
+!herramientas/credenciales/
+herramientas/credenciales/*
+!herramientas/credenciales/helpi_crypto_respaldo.js
+!herramientas/credenciales/respaldar_credenciales_helpi.ps1
+!herramientas/credenciales/restaurar_credenciales_helpi.ps1

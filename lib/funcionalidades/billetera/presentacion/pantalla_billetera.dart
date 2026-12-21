@@ -8,77 +8,199 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../../nucleo/componentes/componentes_helpi.dart';
 import '../../../nucleo/servicios/cliente_api.dart';
+import '../../../nucleo/servicios/servicio_enlaces_pago.dart';
 import '../../../nucleo/tema/colores_app.dart';
+import '../datos/estado_saldo.dart';
 import '../datos/repositorio_billetera.dart';
 
 /// "Mi saldo": saldo disponible, lo retenido en servicios activos,
-/// recargas con tarjeta (Payphone) y el historial de movimientos.
+/// recargas con Stripe (modo de prueba) y el historial de movimientos.
 class PantallaBilletera extends StatefulWidget {
-  const PantallaBilletera({super.key});
+  const PantallaBilletera({
+    super.key,
+    this.repositorio,
+    this.retornoInicial,
+  });
+
+  final RepositorioBilletera? repositorio;
+  final ResultadoRetornoPago? retornoInicial;
+
+  /// Permite evitar abrir instancias duplicadas cuando llega un Deep Link
+  /// y el usuario ya se encuentra en Mi saldo.
+  static bool estaAbierta = false;
 
   @override
   State<PantallaBilletera> createState() => _EstadoPantallaBilletera();
 }
 
-class _EstadoPantallaBilletera extends State<PantallaBilletera> {
+class _EstadoPantallaBilletera extends State<PantallaBilletera>
+    with WidgetsBindingObserver {
   static const _montos = [500, 1000, 2000, 5000]; // centavos
 
-  final _repositorio = RepositorioBilletera();
+  late final RepositorioBilletera _repositorio;
   final _otroMonto = TextEditingController();
 
   Map<String, dynamic>? _datos;
+  String? _ultimaRecargaAcreditadaId;
+  StreamSubscription<ResultadoRetornoPago>? _subEnlaces;
 
-  /// 'prueba' (página propia), 'stripe' (Stripe de prueba), 'payphone' o null.
+  /// `'stripe'` cuando Stripe en modo de prueba está configurado, o `null`.
   String? get _modoPago => _datos?['modoPago'] as String?;
+  bool get _recargasDisponibles =>
+      _datos?['recargasDisponibles'] == true || _modoPago == 'stripe';
 
-  String get _textoPago => switch (_modoPago) {
-    'prueba' =>
-      'Modo de prueba: no se cobra dinero real. Usa la tarjeta '
-          '4111 1111 1111 1111, cualquier fecha futura y cualquier '
-          'CVV. Al terminar vuelves a Helpi y tu saldo se actualiza solo.',
-    'stripe' =>
-      'Pago de prueba con Stripe: no se cobra dinero real. Usa la tarjeta '
-          '4242 4242 4242 4242, cualquier fecha futura y cualquier CVC. '
-          'Al terminar vuelves a Helpi y tu saldo se actualiza solo.',
-    _ =>
-      'El pago se hace en la página segura de Payphone con tarjeta '
-          'Visa o Mastercard, o con tu saldo Payphone. Al terminar vuelves '
-          'a Helpi y tu saldo se actualiza solo.',
-  };
+  String get _textoPago => _recargasDisponibles
+      ? 'El pago se procesa en la página segura de Stripe (entorno de prueba, sin cobros reales). '
+            'Al finalizar vuelves a Helpi y tu saldo se actualiza automáticamente.'
+      : 'Las recargas no están disponibles en este momento.';
   Object? _error;
   bool _cargando = true;
+  bool _actualizando = false;
   bool _pagando = false;
+  bool _esperandoRetornoPago = false;
   int? _seleccion = 1000; // null = otro monto
   Timer? _sondeo;
 
   @override
   void initState() {
     super.initState();
-    _cargar(sincronizar: true);
+    PantallaBilletera.estaAbierta = true;
+    WidgetsBinding.instance.addObserver(this);
+    _repositorio = widget.repositorio ?? RepositorioBilletera();
+
+    _subEnlaces = ServicioEnlacesPago.eventos.listen((evento) {
+      if (!mounted) return;
+      _esperandoRetornoPago = false;
+      unawaited(
+        _cargar(
+          sincronizar: true,
+          mostrarMensaje: true,
+          retorno: evento,
+        ),
+      );
+    });
+
+    final retornoInicial = widget.retornoInicial;
+    _cargar(
+      sincronizar: true,
+      mostrarMensaje: retornoInicial != null,
+      retorno: retornoInicial,
+    );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      final tienePendientes = ((_datos?['recargasPendientes'] as num?) ?? 0) > 0;
+      if (_esperandoRetornoPago || tienePendientes) {
+        _esperandoRetornoPago = false;
+        unawaited(_cargar(sincronizar: true, mostrarMensaje: true));
+      }
+    }
   }
 
   @override
   void dispose() {
+    PantallaBilletera.estaAbierta = false;
+    WidgetsBinding.instance.removeObserver(this);
+    _subEnlaces?.cancel();
     _sondeo?.cancel();
     _otroMonto.dispose();
     super.dispose();
   }
 
-  Future<void> _cargar({bool sincronizar = false}) async {
+  Future<void> _cargar({
+    bool sincronizar = false,
+    bool mostrarMensaje = false,
+    ResultadoRetornoPago? retorno,
+  }) async {
+    if (_actualizando) return;
+    if (mounted) {
+      setState(() => _actualizando = true);
+    }
+
     try {
       final datos = sincronizar
           ? await _repositorio.sincronizar()
           : await _repositorio.obtener();
       if (!mounted) return;
+
+      final recargaMap = datos['ultimaRecargaAcreditada'] is Map
+          ? Map<String, dynamic>.from(datos['ultimaRecargaAcreditada'] as Map)
+          : null;
+      final nuevoIdRecarga = recargaMap?['id']?.toString().trim();
+
+      final resumen = datos['resumenSincronizacion'] is Map
+          ? Map<String, dynamic>.from(datos['resumenSincronizacion'] as Map)
+          : null;
+      final acreditadasAhora =
+          (resumen?['acreditadasAhora'] as num?)?.toInt() ?? 0;
+      final enProceso = (resumen?['enProceso'] as num?)?.toInt() ?? 0;
+      final canceladas = (resumen?['canceladas'] as num?)?.toInt() ?? 0;
+      final rechazadas = (resumen?['rechazadas'] as num?)?.toInt() ?? 0;
+      final pendientes = (datos['recargasPendientes'] as num?)?.toInt() ?? 0;
+
+      final teniaRegistroPrevio = _datos != null;
+      final esNuevaRecargaReal =
+          acreditadasAhora > 0 ||
+          (teniaRegistroPrevio &&
+              nuevoIdRecarga != null &&
+              nuevoIdRecarga.isNotEmpty &&
+              nuevoIdRecarga != _ultimaRecargaAcreditadaId) ||
+          (retorno?.estado == 'exitosa' &&
+              nuevoIdRecarga != null &&
+              nuevoIdRecarga.isNotEmpty &&
+              (retorno?.recargaId == null || retorno?.recargaId == nuevoIdRecarga));
+
       setState(() {
         _datos = datos;
         _error = null;
+        if (nuevoIdRecarga != null && nuevoIdRecarga.isNotEmpty) {
+          _ultimaRecargaAcreditadaId = nuevoIdRecarga;
+        }
       });
+
+      EstadoSaldoHelpi.instancia.actualizarDesdeDatos(datos);
+
+      if (pendientes == 0) {
+        _sondeo?.cancel();
+      }
+
+      if (mostrarMensaje) {
+        String mensaje;
+        if (esNuevaRecargaReal) {
+          mensaje = 'Recarga acreditada correctamente.';
+        } else if (pendientes > 0 || enProceso > 0) {
+          mensaje = 'Tu pago todavía está en proceso.';
+        } else if (canceladas > 0 ||
+            rechazadas > 0 ||
+            retorno?.estado == 'cancelada' ||
+            retorno?.estado == 'rechazada') {
+          mensaje = 'El pago fue cancelado.';
+        } else {
+          mensaje = 'Saldo actualizado.';
+        }
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        aviso(context, mensaje);
+      }
     } catch (error) {
       if (!mounted) return;
-      setState(() => _error = error);
+      if (_datos == null) {
+        setState(() => _error = error);
+      } else if (mostrarMensaje) {
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        aviso(
+          context,
+          'No se pudo actualizar el saldo. Inténtalo nuevamente.',
+        );
+      }
     } finally {
-      if (mounted) setState(() => _cargando = false);
+      if (mounted) {
+        setState(() {
+          _cargando = false;
+          _actualizando = false;
+        });
+      }
     }
   }
 
@@ -107,15 +229,35 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
     setState(() => _pagando = true);
 
     try {
-      final url = await _repositorio.crearRecarga(monto);
-
-      final abierto = await launchUrl(
-        Uri.parse(url),
-        mode: kIsWeb
-            ? LaunchMode.platformDefault
-            : LaunchMode.externalApplication,
-        webOnlyWindowName: '_blank',
+      final plataforma = kIsWeb ? 'web' : 'android';
+      final url = await _repositorio.crearRecarga(
+        monto,
+        plataforma: plataforma,
       );
+      final uri = Uri.parse(url);
+
+      var abierto = false;
+      if (kIsWeb) {
+        // En Flutter Web abre Stripe Checkout en la misma pestaña para evitar
+        // pestañas duplicadas de Helpi al regresar.
+        abierto = await launchUrl(
+          uri,
+          mode: LaunchMode.platformDefault,
+          webOnlyWindowName: '_self',
+        );
+      } else {
+        // En Android prioriza Custom Tabs para que al cerrar regrese a Helpi.
+        abierto = await launchUrl(
+          uri,
+          mode: LaunchMode.inAppBrowserView,
+        );
+        if (!abierto) {
+          abierto = await launchUrl(
+            uri,
+            mode: LaunchMode.externalApplication,
+          );
+        }
+      }
 
       if (!mounted) return;
 
@@ -124,10 +266,10 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
         return;
       }
 
+      _esperandoRetornoPago = true;
       aviso(
         context,
-        'Completa el pago en la página que se abrió. '
-        'Tu saldo se actualizará solo al terminar.',
+        'Completa el pago en Stripe. Al regresar a Helpi tu saldo se actualizará automáticamente.',
       );
       _iniciarSondeo();
       await _cargar();
@@ -139,28 +281,22 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
     }
   }
 
-  /// Después de abrir la página de pago, consulta cada 5 s (máx. 3 min) si ya se pagó.
+  /// Después de abrir Stripe Checkout, consulta cada 5 s (máx. 3 min) si se acreditó la recarga real.
   void _iniciarSondeo() {
     _sondeo?.cancel();
     var intentos = 0;
 
     _sondeo = Timer.periodic(const Duration(seconds: 5), (temporizador) async {
       intentos++;
-      final antes = (_datos?['disponibleCentavos'] as num?) ?? 0;
-
+      final idAntes = _ultimaRecargaAcreditadaId;
       await _cargar(sincronizar: true);
-
-      final despues = (_datos?['disponibleCentavos'] as num?) ?? 0;
-      final pendientes = (_datos?['recargasPendientes'] as num?) ?? 0;
-
-      if (despues > antes && mounted) {
-        aviso(
-          context,
-          '¡Recarga acreditada! Se sumaron '
-          '${RepositorioBilletera.dolares(despues - antes)}.',
-        );
+      if (mounted &&
+          _ultimaRecargaAcreditadaId != null &&
+          _ultimaRecargaAcreditadaId != idAntes) {
+        aviso(context, 'Recarga acreditada correctamente.');
       }
 
+      final pendientes = (_datos?['recargasPendientes'] as num?) ?? 0;
       if (pendientes == 0 || intentos >= 36 || !mounted) {
         temporizador.cancel();
       }
@@ -257,9 +393,18 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
         title: const Text('Mi saldo'),
         actions: [
           IconButton(
+            key: const Key('boton_actualizar_billetera'),
             tooltip: 'Actualizar',
-            onPressed: () => _cargar(sincronizar: true),
-            icon: const Icon(Icons.refresh),
+            onPressed: _actualizando
+                ? null
+                : () => _cargar(sincronizar: true, mostrarMensaje: true),
+            icon: _actualizando
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.refresh),
           ),
         ],
       ),
@@ -335,8 +480,17 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
             ),
           ),
           TextButton(
-            onPressed: () => _cargar(sincronizar: true),
-            child: const Text('Actualizar'),
+            key: const Key('boton_actualizar_pendiente_billetera'),
+            onPressed: _actualizando
+                ? null
+                : () => _cargar(sincronizar: true, mostrarMensaje: true),
+            child: _actualizando
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Text('Actualizar'),
           ),
         ],
       ),
@@ -344,17 +498,44 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
   }
 
   Widget _tarjetaRecarga() {
+    final disponible = _recargasDisponibles;
+
     return TarjetaHelpi(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Text(
-            'Recargar saldo',
-            style: TextStyle(
-              fontSize: 17,
-              fontWeight: FontWeight.w800,
-              color: ColoresApp.azulMarino,
-            ),
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Recargar saldo',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                    color: ColoresApp.azulMarino,
+                  ),
+                ),
+              ),
+              if (disponible)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFE6F4F1),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: const Text(
+                    'Modo prueba · Stripe',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: ColoresApp.turquesaPrincipal,
+                    ),
+                  ),
+                ),
+            ],
           ),
           const SizedBox(height: 12),
           Wrap(
@@ -366,17 +547,21 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
                   label: Text(RepositorioBilletera.dolares(monto)),
                   selected: _seleccion == monto,
                   selectedColor: ColoresApp.verdeMenta,
-                  onSelected: (_) => setState(() => _seleccion = monto),
+                  onSelected: disponible
+                      ? (_) => setState(() => _seleccion = monto)
+                      : null,
                 ),
               ChoiceChip(
                 label: const Text('Otro monto'),
                 selected: _seleccion == null,
                 selectedColor: ColoresApp.verdeMenta,
-                onSelected: (_) => setState(() => _seleccion = null),
+                onSelected: disponible
+                    ? (_) => setState(() => _seleccion = null)
+                    : null,
               ),
             ],
           ),
-          if (_seleccion == null) ...[
+          if (_seleccion == null && disponible) ...[
             const SizedBox(height: 12),
             TextField(
               controller: _otroMonto,
@@ -386,7 +571,7 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
               ],
               decoration: const InputDecoration(
                 labelText: 'Monto en dólares',
-                prefixText: 'USD ',
+                prefixText: '\$ ',
                 hintText: 'Ej. 15',
               ),
               onChanged: (_) => setState(() {}),
@@ -394,7 +579,8 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
           ],
           const SizedBox(height: 14),
           FilledButton.icon(
-            onPressed: _pagando ? null : _recargar,
+            key: const Key('boton_recargar_billetera'),
+            onPressed: (_pagando || !disponible) ? null : _recargar,
             icon: _pagando
                 ? const SizedBox(
                     width: 18,
@@ -403,9 +589,11 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
                   )
                 : const Icon(Icons.credit_card),
             label: Text(
-              _montoElegido == null
-                  ? 'Pagar con tarjeta'
-                  : 'Pagar ${RepositorioBilletera.dolares(_montoElegido)} con tarjeta',
+              !disponible
+                  ? 'Recargas no disponibles'
+                  : (_montoElegido == null
+                        ? 'Pagar con tarjeta'
+                        : 'Pagar ${RepositorioBilletera.dolares(_montoElegido)} con tarjeta'),
             ),
           ),
           const SizedBox(height: 8),
@@ -419,7 +607,10 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
   }
 
   Widget _tarjetaComoFunciona() {
-    final porcentaje = (_datos?['comisionPorcentaje'] as num?) ?? 13;
+    final porcentaje =
+        (_datos?['comisionPorcentaje'] as num?) ??
+        RepositorioBilletera.porcentajePorDefecto;
+    final textoPorcentaje = RepositorioBilletera.formatearPorcentaje(porcentaje);
 
     return TarjetaHelpi(
       color: ColoresApp.verdeMenta,
@@ -432,11 +623,11 @@ class _EstadoPantallaBilletera extends State<PantallaBilletera> {
           ),
           const SizedBox(height: 8),
           Text(
-            '• Al aceptar una solicitud se retiene el $porcentaje% del valor '
+            '• Al aceptar una solicitud se retiene el $textoPorcentaje del valor '
             'del servicio de tu saldo.\n'
             '• Si el servicio se completa, lo retenido se descuenta como comisión.\n'
             '• Si el servicio se cancela, lo retenido vuelve a tu saldo disponible.\n'
-            '• Necesitas saldo suficiente para poder aceptar solicitudes.',
+            '• El pago del servicio se acuerda directamente entre solicitante y prestador.',
             style: const TextStyle(fontSize: 13, height: 1.4),
           ),
         ],

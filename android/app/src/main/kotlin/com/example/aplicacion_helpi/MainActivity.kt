@@ -16,13 +16,24 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     companion object {
         private const val CANAL_METODO = "com.proyecto.helpi/notificaciones"
+        private const val CANAL_ENLACES = "com.proyecto.helpi/enlaces"
         private const val CANAL_NOTIFICACIONES_ID = "helpi_notificaciones"
         private const val CANAL_NOTIFICACIONES_NOMBRE = "Notificaciones de Helpi"
     }
 
+    private var canalEnlaces: MethodChannel? = null
+    private var enlaceInicial: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         crearCanalNotificaciones()
+        capturarEnlace(intent, notificarFlutter = false)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        capturarEnlace(intent, notificarFlutter = true)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -37,6 +48,29 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        canalEnlaces = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CANAL_ENLACES).apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "obtenerEnlaceInicial" -> {
+                        val pendiente = enlaceInicial
+                        enlaceInicial = null
+                        result.success(pendiente)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+    }
+
+    private fun capturarEnlace(intent: Intent?, notificarFlutter: Boolean) {
+        val uri = intent?.dataString?.trim() ?: return
+        if (!uri.startsWith("helpi://")) return
+        if (notificarFlutter && canalEnlaces != null) {
+            canalEnlaces?.invokeMethod("enlaceRecibido", uri)
+        } else {
+            enlaceInicial = uri
+        }
     }
 
     private fun crearCanalNotificaciones() {

@@ -13,6 +13,7 @@ import '../../../nucleo/componentes/componentes_helpi.dart';
 import '../../../nucleo/componentes/mapa_mapbox_web.dart';
 import '../../../nucleo/servicios/cliente_api.dart';
 import '../../../nucleo/servicios/configuracion_mapbox.dart';
+import '../../../nucleo/servicios/coordenadas.dart';
 import '../../../nucleo/servicios/repositorio_ubicaciones.dart';
 import '../../../nucleo/servicios/servicio_gps.dart';
 import '../../../nucleo/tema/colores_app.dart';
@@ -154,6 +155,7 @@ class PantallaElegirUbicacion extends StatefulWidget {
     this.latitud,
     this.longitud,
     this.direccionInicial,
+    this.centroRuta,
     this.repositorioUbicaciones,
     this.servicioGps,
     this.tileProviderMapa,
@@ -166,6 +168,9 @@ class PantallaElegirUbicacion extends StatefulWidget {
   final double? latitud;
   final double? longitud;
   final String? direccionInicial;
+
+  /// Solo encuadra el selector. Nunca se confirma como origen por defecto.
+  final ll.LatLng? centroRuta;
 
   /// Inyección opcional para pruebas automatizadas sin red real.
   final RepositorioUbicaciones? repositorioUbicaciones;
@@ -254,6 +259,9 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
   String _tokenPublico = '';
   EstadoTokenMapbox _estadoToken = EstadoTokenMapbox.ausente;
 
+  bool get _respaldoRuta => widget.centroRuta != null &&
+      (_estadoToken != EstadoTokenMapbox.valido || _errorMapa != null);
+
   bool get _usarMapaGlWeb => kIsWeb && !widget.forzarMapaWeb;
   bool get _usarMapaPruebas => !kIsWeb && widget.forzarMapaWeb;
 
@@ -275,9 +283,10 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
 
     final inicialCiudad =
         _centrosCiudades[_ciudadSeleccionada] ?? _centrosCiudades['Riobamba']!;
-    _punto = _CoordenadaMapa(
-      latitud: widget.latitud ?? inicialCiudad.latitud,
-      longitud: widget.longitud ?? inicialCiudad.longitud,
+    final inicial = leerPunto(widget.latitud, widget.longitud) ?? widget.centroRuta;
+    _punto = inicial == null ? inicialCiudad : _CoordenadaMapa(
+      latitud: inicial.latitude,
+      longitud: inicial.longitude,
     );
 
     if (widget.forzarFalloEstiloPersonalizado) {
@@ -501,8 +510,8 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
       Duration(milliseconds: duracionMs + 400),
     );
 
-    if (_estadoToken != EstadoTokenMapbox.valido) return;
-    if (_usarMapaPruebas) {
+    if (_estadoToken != EstadoTokenMapbox.valido && !_respaldoRuta) return;
+    if (_usarMapaPruebas || _respaldoRuta) {
       try {
         _controlMapaPruebas.move(coordenada.toLatLng(), zoom);
       } catch (_) {}
@@ -1028,6 +1037,12 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
 
   void _confirmarUbicacion() {
     if (_confirmando) return;
+    if (leerPunto(_punto.latitud, _punto.longitud) == null ||
+        (_origenActual == _OrigenMovimientoUbicacion.inicializacion &&
+            leerPunto(widget.latitud, widget.longitud) == null)) {
+      aviso(context, 'Selecciona un punto en el mapa.');
+      return;
+    }
     final ciudad = _ciudadSeleccionada.trim();
     final sector = _sectorSeleccionado.trim();
 
@@ -1186,8 +1201,8 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
               children: [
                 Positioned.fill(child: _construirMapaInteractivo()),
 
-                if (_estadoToken == EstadoTokenMapbox.valido &&
-                    _errorMapa == null)
+                if (_respaldoRuta ||
+                    (_estadoToken == EstadoTokenMapbox.valido && _errorMapa == null))
                   const Positioned.fill(
                     child: IgnorePointer(
                       child: Center(child: _MarcadorCentralHelpi()),
@@ -1527,7 +1542,7 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
   }
 
   Widget _construirMapaInteractivo() {
-    if (_estadoToken == EstadoTokenMapbox.ausente) {
+    if (!_respaldoRuta && _estadoToken == EstadoTokenMapbox.ausente) {
       return const _EstadoMapaRespaldo(
         icono: Icons.map_outlined,
         titulo: 'Mapa interactivo pendiente de token público',
@@ -1536,7 +1551,7 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
       );
     }
 
-    if (_estadoToken == EstadoTokenMapbox.privadoNoPermitido) {
+    if (!_respaldoRuta && _estadoToken == EstadoTokenMapbox.privadoNoPermitido) {
       return const _EstadoMapaRespaldo(
         icono: Icons.lock_outline_rounded,
         titulo: 'Token de Mapbox no válido para cliente',
@@ -1546,7 +1561,7 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
       );
     }
 
-    if (_errorMapa != null) {
+    if (!_respaldoRuta && _errorMapa != null) {
       return _EstadoMapaRespaldo(
         icono: Icons.wifi_off_rounded,
         titulo: 'No se pudo cargar el mapa',
@@ -1560,7 +1575,7 @@ class _PantallaElegirUbicacionState extends State<PantallaElegirUbicacion> {
       );
     }
 
-    if (_usarMapaPruebas) {
+    if (_usarMapaPruebas || _respaldoRuta) {
       return Stack(
         children: [
           FlutterMap(

@@ -2722,18 +2722,19 @@ test('Billetera: el administrador al retirar o eliminar devuelve lo retenido', a
   }
 });
 
-test('Billetera: recarga con Payphone se confirma y acredita una sola vez', async () => {
+test('Billetera: recarga con Stripe se confirma y acredita una sola vez', async () => {
   const { almacen, servicio, uidPrestador } = crearEscenarioBase();
   dejarSaldo(almacen, uidPrestador, 0);
 
   const preparadas = new Map();
   let estadoPago = 'Approved';
   const pasarela = {
+    modo: 'stripe',
     async preparar(datos) {
       preparadas.set(datos.clientTransactionId, datos);
       return {
-        paymentId: 'pay_1',
-        url: `https://pay.payphonetodoesposible.com/Anonymous/Index?paymentId=pay_1`,
+        paymentId: 'cs_test_recarga_1',
+        url: 'https://checkout.stripe.com/c/pay/cs_test_recarga_1',
       };
     },
     async confirmar(id, clientTxId) {
@@ -2745,7 +2746,8 @@ test('Billetera: recarga con Payphone se confirma y acredita una sola vez', asyn
         statusCode: estadoPago === 'Approved' ? 3 : 2,
         amount: datos.montoCentavos,
         cardBrand: 'Visa',
-        lastDigits: '1234',
+        lastDigits: '4242',
+        pasarela: 'Stripe',
       };
     },
   };
@@ -2757,45 +2759,54 @@ test('Billetera: recarga con Payphone se confirma y acredita una sola vez', asyn
   );
   await assert.rejects(
     servicio.crearRecarga(uidPrestador, 1000, null),
-    (e) => e instanceof ErrorHelpi && e.estado === 503,
+    (e) =>
+      e instanceof ErrorHelpi &&
+      e.estado === 503 &&
+      e.message === 'Las recargas no están disponibles en este momento.',
   );
 
   const { id, url } = await servicio.crearRecarga(uidPrestador, 1000, pasarela, {
     appUrl: 'http://localhost:5000/',
     servidorUrl: 'http://localhost:3000',
   });
-  assert.match(url, /payphone/);
+  assert.match(url, /checkout\.stripe\.com/);
   const preparada = preparadas.get(id);
-  assert.equal(preparada.responseUrl, 'http://localhost:3000/api/payphone/respuesta');
-  assert.equal(preparada.cancellationUrl, 'http://localhost:5000/?recarga=cancelada');
+  assert.equal(preparada.responseUrl, 'http://localhost:3000/api/stripe/respuesta');
+  assert.equal(
+    preparada.cancellationUrl,
+    `http://localhost:3000/api/stripe/cancelado?clientTransactionId=${id}`,
+  );
   assert.equal(preparada.montoCentavos, 1000);
 
   // Pendiente mientras no se confirme.
   let billetera = await servicio.obtenerBilletera(uidPrestador);
   assert.equal(billetera.disponibleCentavos, 0);
   assert.equal(billetera.recargasPendientes, 1);
+  assert.equal(billetera.ultimaRecargaAcreditada, null);
 
   // Datos inválidos o clientTransactionId desconocido: no acredita.
-  assert.equal((await servicio.confirmarRecargaPayphone('abc', id, pasarela)).acreditada, false);
-  assert.equal((await servicio.confirmarRecargaPayphone(55, 'NOEXISTE', pasarela)).acreditada, false);
+  assert.equal((await servicio.confirmarRecarga('', id, pasarela)).acreditada, false);
+  assert.equal((await servicio.confirmarRecarga('cs_test_recarga_1', 'NOEXISTE', pasarela)).acreditada, false);
 
-  // Payphone aprueba: se acredita.
-  const resultado = await servicio.confirmarRecargaPayphone('987', id, pasarela);
+  // Stripe aprueba: se acredita.
+  const resultado = await servicio.confirmarRecarga('cs_test_recarga_1', id, pasarela);
   assert.equal(resultado.acreditada, true);
+  assert.equal(resultado.recargaId, id);
   billetera = await servicio.obtenerBilletera(uidPrestador);
   assert.equal(billetera.disponibleCentavos, 1000);
   assert.equal(billetera.recargasPendientes, 0);
-  assert.match(billetera.movimientos[0].descripcion, /Payphone \(Visa 1234\)/);
+  assert.equal(billetera.ultimaRecargaAcreditada?.id, id);
+  assert.match(billetera.movimientos[0].descripcion, /Stripe \(Visa 4242\)/);
 
   // El usuario recarga la página de respuesta: no se duplica.
-  const repetida = await servicio.confirmarRecargaPayphone('987', id, pasarela);
+  const repetida = await servicio.confirmarRecarga('cs_test_recarga_1', id, pasarela);
   assert.equal(repetida.motivo, 'ya_acreditada');
   assert.equal(saldoDe(almacen, uidPrestador).disponibleCentavos, 1000);
 
-  // Pago cancelado en Payphone: no suma y queda rechazada.
+  // Pago cancelado en Stripe: no suma y queda rechazada.
   estadoPago = 'Canceled';
   const segunda = await servicio.crearRecarga(uidPrestador, 500, pasarela);
-  const cancelada = await servicio.confirmarRecargaPayphone('988', segunda.id, pasarela);
+  const cancelada = await servicio.confirmarRecarga('cs_test_recarga_2', segunda.id, pasarela);
   assert.equal(cancelada.acreditada, false);
   assert.equal((await almacen.get(`recargas/${segunda.id}`)).estado, 'rechazada');
   assert.equal(saldoDe(almacen, uidPrestador).disponibleCentavos, 1000);

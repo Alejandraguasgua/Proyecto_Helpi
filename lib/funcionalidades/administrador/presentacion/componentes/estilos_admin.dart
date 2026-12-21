@@ -1,6 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
+import '../../../billetera/datos/repositorio_billetera.dart';
 import '../../datos/repositorio_admin.dart';
 
 /// Puntos de ruptura responsivos del panel administrativo.
@@ -283,6 +284,5 @@ String? textoSuspensionAdmin(Map<String, dynamic> usuario) {
 }
 
 String formatoDolaresAdmin(Object? centavos) {
-  final valor = centavos is num ? centavos : 0;
-  return 'USD ${(valor / 100).toStringAsFixed(2)}';
+  return RepositorioBilletera.dolares(centavos);
 }

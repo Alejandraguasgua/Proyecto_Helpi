@@ -8,6 +8,7 @@ import '../../../nucleo/servicios/catalogo_categorias.dart';
 import '../../../nucleo/servicios/cliente_api.dart';
 import '../../../nucleo/servicios/rutas_mapa.dart';
 import '../../../nucleo/tema/colores_app.dart';
+import '../../billetera/datos/estado_saldo.dart';
 import '../../billetera/datos/repositorio_billetera.dart';
 import '../../billetera/presentacion/pantalla_billetera.dart';
 import '../../notificaciones/datos/repositorio_notificaciones.dart';
@@ -38,6 +39,7 @@ class VistaPrestador extends StatefulWidget {
     this.repositorioSolicitudes,
     this.repositorioPerfil,
     this.repositorioNotificaciones,
+    this.repositorioBilletera,
     this.preferencias,
     this.tileProviderMapa,
     this.forzarErrorMapa = false,
@@ -58,6 +60,7 @@ class VistaPrestador extends StatefulWidget {
   final RepositorioSolicitudes? repositorioSolicitudes;
   final RepositorioPerfil? repositorioPerfil;
   final RepositorioNotificaciones? repositorioNotificaciones;
+  final RepositorioBilletera? repositorioBilletera;
   final PreferenciasPrestador? preferencias;
   final TileProvider? tileProviderMapa;
   final bool forzarErrorMapa;
@@ -102,6 +105,7 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
   late final RepositorioSolicitudes _repositorio;
   late final RepositorioPerfil _repositorioPerfil;
   late final RepositorioNotificaciones _repositorioNotificaciones;
+  late final RepositorioBilletera _repositorioBilletera;
   late final PreferenciasPrestador _preferencias;
   final _busqueda = TextEditingController();
 
@@ -181,6 +185,8 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
     _repositorioPerfil = widget.repositorioPerfil ?? RepositorioPerfil();
     _repositorioNotificaciones =
         widget.repositorioNotificaciones ?? RepositorioNotificaciones();
+    _repositorioBilletera =
+        widget.repositorioBilletera ?? RepositorioBilletera();
     _preferencias = widget.preferencias ?? PreferenciasPrestador();
     _disponibleParaTrabajar = widget.disponibleParaTrabajar;
     _copiarUbicacion();
@@ -555,6 +561,7 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
     }
 
     // Respaldo solo cuando VistaPrestador se instancia aislada (p. ej. en pruebas).
+    final uid = _uidEfectivo;
     final resultado = await Navigator.of(context).push<Map<String, String>>(
       MaterialPageRoute(
         builder: (_) => PantallaElegirUbicacion(
@@ -566,19 +573,19 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
       ),
     );
 
-    if (resultado == null || !mounted) return;
+    if (resultado == null || !mounted || uid != _uidEfectivo) return;
 
     final latitud = double.tryParse(resultado['latitud'] ?? '');
     final longitud = double.tryParse(resultado['longitud'] ?? '');
     final ciudad = resultado['ciudad']?.trim() ?? '';
 
-    if (latitud == null || longitud == null || ciudad.isEmpty) {
+    if (!MapaSolicitudesPrestador.coordenadasValidas(latitud, longitud) || ciudad.isEmpty) {
       aviso(context, 'Selecciona un punto y una ciudad.');
       return;
     }
 
-    await _preferencias.guardarUbicacion(_uidEfectivo, resultado);
-    if (!mounted) return;
+    await _preferencias.guardarUbicacion(uid, resultado);
+    if (!mounted || uid != _uidEfectivo) return;
 
     setState(() {
       _ciudad = ciudad;
@@ -706,11 +713,6 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
         '${dos(fecha.hour)}:${dos(fecha.minute)}';
   }
 
-  String _monto(Map<String, dynamic> solicitud) {
-    final centavos = (solicitud['montoCentavos'] as num?) ?? 0;
-    return 'USD ${(centavos / 100).toStringAsFixed(2)}';
-  }
-
   Future<void> _verPerfil(Map<String, dynamic> solicitud) async {
     if (_ocupada) return;
 
@@ -748,43 +750,105 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
     });
 
     try {
-      final comision = RepositorioBilletera.comision(
-        solicitud['montoCentavos'],
-      );
+      // Consulta el saldo y la comisión vigente del backend antes de confirmar.
+      num porcentajeVigente = EstadoSaldoHelpi.instancia.comisionPorcentaje;
+      int? saldoDisponible = EstadoSaldoHelpi.instancia.saldoCentavos;
 
-      final confirmar = await showDialog<bool>(
-        context: context,
-        builder: (dialogo) => AlertDialog(
-          title: const Text('Aceptar solicitud'),
-          content: Text(
-            '${solicitud['titulo']}\n\n'
-            'Fecha: ${_fecha(solicitud['fechaServicio'])}\n'
-            'Monto ofrecido: ${_monto(solicitud)}\n\n'
-            'Se retendrán ${RepositorioBilletera.dolares(comision)} (13%) de tu '
-            'saldo. Se descuentan cuando el servicio se complete y se '
-            'devuelven si se cancela.\n\n'
-            '¿Quieres aceptar este servicio?',
+      Future<void> cargarResumenBilletera() async {
+        if (widget.repositorioBilletera == null && Firebase.apps.isEmpty) {
+          return;
+        }
+        try {
+          final billetera = await _repositorioBilletera.obtener(
+            silenciosa: true,
+          );
+          EstadoSaldoHelpi.instancia.actualizarDesdeDatos(billetera);
+          final p = billetera['comisionPorcentaje'];
+          if (p is num) porcentajeVigente = p;
+          final s = billetera['disponibleCentavos'];
+          if (s is num) saldoDisponible = s.toInt();
+        } catch (_) {
+          // Si no se puede consultar antes, el backend valida igualmente al aceptar.
+        }
+      }
+
+      await cargarResumenBilletera();
+      if (!mounted) return;
+
+      while (true) {
+        final montoCentavos = (solicitud['montoCentavos'] as num?)?.toInt() ?? 0;
+        final comision = RepositorioBilletera.comision(
+          montoCentavos,
+          porcentaje: porcentajeVigente,
+        );
+        final gananciaNeta = montoCentavos - comision;
+        final saldoDespues = saldoDisponible != null
+            ? saldoDisponible! - comision
+            : null;
+        final textoPorcentaje = RepositorioBilletera.formatearPorcentaje(
+          porcentajeVigente,
+        );
+
+        final lineas = <String>[
+          '${solicitud['titulo']}',
+          'Fecha: ${_fecha(solicitud['fechaServicio'])}',
+          '',
+          'Valor del servicio: ${RepositorioBilletera.dolares(montoCentavos)}',
+          'Comisión Helpi ($textoPorcentaje): ${RepositorioBilletera.dolares(comision)}',
+          'Ganancia neta estimada: ${RepositorioBilletera.dolares(gananciaNeta)}',
+          if (saldoDisponible != null)
+            'Saldo disponible: ${RepositorioBilletera.dolares(saldoDisponible)}',
+          if (saldoDespues != null)
+            'Saldo después de aceptar: ${RepositorioBilletera.dolares(saldoDespues)}',
+          '',
+          'La comisión se retiene al aceptar, se descuenta al completar y se devuelve si se cancela.',
+        ];
+
+        if (!mounted) return;
+        final confirmar = await showDialog<bool>(
+          context: context,
+          builder: (dialogo) => AlertDialog(
+            title: const Text('Aceptar solicitud'),
+            content: Text(lineas.join('\n')),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogo, false),
+                child: const Text('Volver'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogo, true),
+                child: const Text('Aceptar servicio'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogo, false),
-              child: const Text('Volver'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dialogo, true),
-              child: const Text('Aceptar servicio'),
-            ),
-          ],
-        ),
-      );
+        );
 
-      if (confirmar != true || !mounted) return;
+        if (confirmar != true || !mounted) return;
 
-      // El servidor valida el rol, la disponibilidad y evita la doble aceptación.
-      await _repositorio.accion(solicitud['id'].toString(), 'aceptar');
+        try {
+          // El servidor calcula y valida la comisión vigente y el saldo.
+          await _repositorio.accion(
+            solicitud['id'].toString(),
+            'aceptar',
+            datos: {'comisionPorcentajeEsperado': porcentajeVigente},
+          );
+          break;
+        } on ErrorApiHelpi catch (error) {
+          if (error.codigoEstado == 409 &&
+              error.codigoError == 'COMISION_ACTUALIZADA') {
+            if (!mounted) return;
+            aviso(context, error.mensaje);
+            await cargarResumenBilletera();
+            if (!mounted) return;
+            continue;
+          }
+          rethrow;
+        }
+      }
 
       if (!mounted) return;
 
+      EstadoSaldoHelpi.instancia.notificarCambio();
       aviso(
         context,
         'Servicio aceptado. Puedes verlo en Mis servicios como prestador.',
@@ -884,14 +948,7 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
       alVerSolicitante: () => _verPerfil(solicitud),
       alComoLlegar: punto == null
           ? null
-          : () => RutasMapa.abrirComoLlegar(
-              context,
-              latitud: punto.latitud,
-              longitud: punto.longitud,
-              titulo: '${solicitud['titulo'] ?? 'Cómo llegar'}',
-              origenLatitud: _latitud,
-              origenLongitud: _longitud,
-            ),
+          : () => RutasMapa.abrirComoLlegar(context, solicitud),
     );
   }
 
@@ -1233,14 +1290,7 @@ class _EstadoVistaPrestador extends State<VistaPrestador> {
       alOcultar: () => _ocultar(solicitud),
       alComoLlegar: punto == null
           ? null
-          : () => RutasMapa.abrirComoLlegar(
-              context,
-              latitud: punto.latitud,
-              longitud: punto.longitud,
-              titulo: '${solicitud['titulo'] ?? 'Cómo llegar'}',
-              origenLatitud: _latitud,
-              origenLongitud: _longitud,
-            ),
+          : () => RutasMapa.abrirComoLlegar(context, solicitud),
     );
   }
 

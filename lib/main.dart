@@ -6,6 +6,7 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 
 import 'firebase_options.dart';
 import 'nucleo/servicios/configuracion_mapbox.dart';
+import 'nucleo/servicios/servicio_enlaces_pago.dart';
 import 'nucleo/tema/tema_app.dart';
 import 'nucleo/servicios/servicio_notificaciones.dart';
 import 'funcionalidades/bienvenida/presentacion/pantalla_logo.dart';
@@ -42,6 +43,7 @@ Future<void> main() async {
   }
 
   await ServicioNotificaciones.iniciar();
+  await ServicioEnlacesPago.iniciar();
 
   runApp(const MyApp());
 }

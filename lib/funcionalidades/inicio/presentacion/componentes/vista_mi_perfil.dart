@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../../../../nucleo/tema/colores_app.dart';
+import '../../../billetera/datos/repositorio_billetera.dart';
 
 /// Vista rediseñada de la sección "Mi perfil" de Helpi.
 ///
@@ -1407,7 +1408,7 @@ class _TarjetaMiSaldo extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final textoSaldo = saldoCentavos != null
-        ? '\$${(saldoCentavos! / 100).toStringAsFixed(2)}'
+        ? RepositorioBilletera.dolares(saldoCentavos)
         : null;
 
     return Container(

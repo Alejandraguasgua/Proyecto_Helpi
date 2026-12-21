@@ -5,6 +5,7 @@ import 'package:latlong2/latlong.dart';
 
 import '../../../../nucleo/componentes/mapa_mapbox_web.dart';
 import '../../../../nucleo/servicios/configuracion_mapbox.dart';
+import '../../../../nucleo/servicios/coordenadas.dart';
 import '../../../../nucleo/tema/colores_app.dart';
 
 /// Mapa interactivo de solicitudes disponibles del prestador basado en
@@ -40,30 +41,11 @@ class MapaSolicitudesPrestador extends StatefulWidget {
   /// Permite simular un fallo de carga del mapa en pruebas automatizadas.
   final bool forzarErrorMapa;
 
-  static bool coordenadasValidas(double? latitud, double? longitud) {
-    return latitud != null &&
-        longitud != null &&
-        latitud.isFinite &&
-        longitud.isFinite &&
-        latitud >= -90 &&
-        latitud <= 90 &&
-        longitud >= -180 &&
-        longitud <= 180;
-  }
+  static bool coordenadasValidas(double? latitud, double? longitud) =>
+      leerPunto(latitud, longitud) != null;
 
-  static LatLng? extraerPunto(Map<String, dynamic> solicitud) {
-    final ubicacion = solicitud['ubicacion'];
-    if (ubicacion is! Map) return null;
-
-    final latRaw = ubicacion['latitud'];
-    final lngRaw = ubicacion['longitud'];
-
-    final lat = latRaw is num ? latRaw.toDouble() : double.tryParse('$latRaw');
-    final lng = lngRaw is num ? lngRaw.toDouble() : double.tryParse('$lngRaw');
-
-    if (!coordenadasValidas(lat, lng)) return null;
-    return LatLng(lat!, lng!);
-  }
+  static LatLng? extraerPunto(Map<String, dynamic> solicitud) =>
+      puntoUbicacion(solicitud['ubicacion']);
 
   static String formatearPrecio(dynamic montoCentavos) {
     final centavos = (montoCentavos as num?) ?? 0;

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 
+import 'coordenadas.dart';
 import 'geolocalizacion_web.dart';
 
 enum EstadoResultadoGps {
@@ -34,7 +35,7 @@ class ResultadoGpsHelpi {
   final String? mensaje;
 
   bool get exitoso =>
-      estado == EstadoResultadoGps.ok && latitud != null && longitud != null;
+      estado == EstadoResultadoGps.ok && leerPunto(latitud, longitud) != null;
 
   bool get puedeAbrirAjustesUbicacion =>
       !kIsWeb && estado == EstadoResultadoGps.servicioDesactivado;

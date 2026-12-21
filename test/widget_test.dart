@@ -57,7 +57,11 @@ void main() {
       // Navega hacia "Mis servicios".
       await tester.tap(find.text('Mis servicios'));
       await tester.pumpAndSettle();
-      expect(find.text('Mis solicitudes'), findsOneWidget);
+      expect(
+        find.byKey(const Key('campo_busqueda_mis_servicios')),
+        findsOneWidget,
+      );
+      expect(find.text('Todos'), findsOneWidget);
     },
   );
 

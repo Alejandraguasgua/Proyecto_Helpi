@@ -321,7 +321,7 @@ void main() {
       expect(find.byKey(const Key('admin_menu_escritorio')), findsOneWidget);
       expect(find.text('Indicadores principales'), findsOneWidget);
       expect(find.text('120'), findsOneWidget);
-      expect(find.text('USD 845.00'), findsOneWidget);
+      expect(find.text('\$845,00'), findsOneWidget);
 
       // 2. Usuarios (Solicitantes + Prestadores)
       await tester.tap(find.text('Usuarios'));

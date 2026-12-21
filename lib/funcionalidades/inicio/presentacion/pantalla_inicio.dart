@@ -7,9 +7,11 @@ import 'package:image_picker/image_picker.dart';
 
 import '../../../nucleo/componentes/componentes_helpi.dart';
 import '../../../nucleo/servicios/cliente_api.dart';
+import '../../../nucleo/servicios/servicio_enlaces_pago.dart';
 import '../../../nucleo/servicios/servicio_notificaciones.dart';
 import '../../../nucleo/tema/colores_app.dart';
 import '../../registro/datos/repositorio_perfil.dart';
+import '../../../nucleo/servicios/coordenadas.dart';
 import '../datos/preferencias_prestador.dart';
 
 import 'componentes/banner_bienvenida_helpi.dart';
@@ -34,6 +36,7 @@ import '../../bienvenida/presentacion/pantalla_bienvenida.dart';
 import '../../administrador/datos/repositorio_admin.dart';
 import '../../administrador/presentacion/pantalla_admin.dart';
 import '../../proveedor/presentacion/pantalla_solicitud_proveedor.dart';
+import '../../billetera/datos/estado_saldo.dart';
 import '../../billetera/datos/repositorio_billetera.dart';
 import '../../billetera/presentacion/pantalla_billetera.dart';
 import '../../chat/datos/repositorio_chat.dart';
@@ -86,6 +89,7 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
   int? _saldoCentavos;
   Timer? _temporizadorNotificaciones;
   StreamSubscription<EventoNotificacionPush>? _subPush;
+  StreamSubscription<ResultadoRetornoPago>? _subEnlacesPago;
 
   String _ciudad = 'Riobamba';
   String _sector = '';
@@ -119,11 +123,23 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
     return '';
   }
 
+  int _ultimaSolicitudSaldo = 0;
+
   @override
   void initState() {
     super.initState();
 
     _perfil = Map<String, dynamic>.from(widget.perfil);
+    _cambiosUbicacion = PreferenciasPrestador.cambiosUbicacion.listen((uid) {
+      if (mounted && uid == _uidActual && !_abriendoUbicacion) {
+        _cargarPreferencias();
+      }
+    });
+    _ultimaSolicitudSaldo = EstadoSaldoHelpi.instancia.solicitudesPendientes;
+    EstadoSaldoHelpi.instancia.addListener(_alCambiarEstadoSaldo);
+    _subEnlacesPago = ServicioEnlacesPago.eventos.listen(
+      _alRecibirRetornoPago,
+    );
 
     final ciudad = (_perfil['ciudad'] ?? '').toString().trim();
 
@@ -154,15 +170,50 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
             ),
           );
         }
+        final retornoPendiente = ServicioEnlacesPago.consumirPendiente();
+        if (retornoPendiente != null) {
+          _alRecibirRetornoPago(retornoPendiente);
+        }
       }
     });
   }
 
+  void _alRecibirRetornoPago(ResultadoRetornoPago resultado) {
+    if (!mounted) return;
+    // Si PantallaBilletera ya está abierta, ella misma escucha el evento y sincroniza.
+    if (PantallaBilletera.estaAbierta) return;
+    Navigator.of(context)
+        .push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => PantallaBilletera(retornoInicial: resultado),
+          ),
+        )
+        .then((_) {
+          if (mounted) _actualizarSaldo();
+        });
+  }
+
   @override
   void dispose() {
+    EstadoSaldoHelpi.instancia.removeListener(_alCambiarEstadoSaldo);
     _temporizadorNotificaciones?.cancel();
+    _cambiosUbicacion.cancel();
     _subPush?.cancel();
+    _subEnlacesPago?.cancel();
     super.dispose();
+  }
+
+  void _alCambiarEstadoSaldo() {
+    if (!mounted) return;
+    final saldoCompartido = EstadoSaldoHelpi.instancia.saldoCentavos;
+    if (saldoCompartido != null && saldoCompartido != _saldoCentavos) {
+      setState(() => _saldoCentavos = saldoCompartido);
+    }
+    final pendientes = EstadoSaldoHelpi.instancia.solicitudesPendientes;
+    if (pendientes != _ultimaSolicitudSaldo) {
+      _ultimaSolicitudSaldo = pendientes;
+      _actualizarSaldo();
+    }
   }
 
   void _iniciarContadorNotificaciones() {
@@ -176,6 +227,7 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
       if (mounted) {
         _actualizarNotificacionesSinLeer();
         _actualizarChatsSinLeer();
+        _actualizarSaldo();
       }
     });
     _temporizadorNotificaciones = Timer.periodic(
@@ -192,14 +244,12 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
   Future<void> _actualizarSaldo() async {
     if (Firebase.apps.isEmpty || !_esPrestador) return;
 
-    try {
-      final billetera = await RepositorioBilletera().obtener(silenciosa: true);
-      final saldo = (billetera['disponibleCentavos'] as num?)?.toInt() ?? 0;
-      if (mounted && saldo != _saldoCentavos) {
-        setState(() => _saldoCentavos = saldo);
-      }
-    } catch (_) {
-      // Sin conexión: se deja el valor anterior.
+    final saldo = await EstadoSaldoHelpi.instancia.sincronizar(
+      RepositorioBilletera(),
+      silenciosa: true,
+    );
+    if (mounted && saldo != null && saldo != _saldoCentavos) {
+      setState(() => _saldoCentavos = saldo);
     }
   }
 
@@ -369,41 +419,22 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
         .push(MaterialPageRoute<void>(builder: (_) => const PantallaAdmin()));
   }
 
+  late final StreamSubscription<String> _cambiosUbicacion;
+  int _versionUbicacion = 0;
+
   Future<void> _cargarPreferencias() async {
-    try {
-      final ubicacion = await _preferencias.leerUbicacion(_uidActual);
-
-      String? ciudad;
-      String sector = '';
-
-      double? latitud;
-      double? longitud;
-
-      if (ubicacion != null) {
-        ciudad = ubicacion['ciudad']?.toString();
-        sector = (ubicacion['sector'] ?? '').toString();
-
-        latitud = double.tryParse((ubicacion['latitud'] ?? '').toString());
-
-        longitud = double.tryParse((ubicacion['longitud'] ?? '').toString());
-      }
-
-      if (!mounted) return;
-
-      setState(() {
-        if (ciudad != null && ciudad.trim().isNotEmpty) {
-          _ciudad = ciudad.trim();
-        }
-
-        _sector = sector;
-        _latitud = latitud;
-        _longitud = longitud;
-      });
-    } catch (_) {
-      if (!mounted) return;
-
-      aviso(context, 'No se pudieron recuperar algunas preferencias locales.');
-    }
+    final uid = _uidActual;
+    final version = ++_versionUbicacion;
+    final ubicacion = await _preferencias.leerUbicacion(uid);
+    if (!mounted || version != _versionUbicacion || uid != _uidActual) return;
+    final punto = puntoUbicacion(ubicacion);
+    final ciudad = ubicacion?['ciudad']?.toString().trim() ?? '';
+    setState(() {
+      if (ciudad.isNotEmpty) _ciudad = ciudad;
+      _sector = ubicacion?['sector']?.toString() ?? '';
+      _latitud = punto?.latitude;
+      _longitud = punto?.longitude;
+    });
   }
 
   Future<void> _abrirSolicitudProveedor() async {
@@ -629,6 +660,7 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
 
   Future<void> _cambiarUbicacion() async {
     if (_abriendoUbicacion) return;
+    final uid = _uidActual;
 
     setState(() => _abriendoUbicacion = true);
 
@@ -644,28 +676,25 @@ class _EstadoPantallaInicio extends State<PantallaInicio> {
         ),
       );
 
-      if (ubicacion == null || !mounted) return;
+      if (ubicacion == null || !mounted || uid != _uidActual) return;
 
       final nuevaCiudad = (ubicacion['ciudad'] ?? '').trim();
-      final nuevaLatitud = double.tryParse(ubicacion['latitud'] ?? '');
-      final nuevaLongitud = double.tryParse(ubicacion['longitud'] ?? '');
-
-      if (nuevaCiudad.isEmpty ||
-          nuevaLatitud == null ||
-          nuevaLongitud == null) {
+      final punto = puntoUbicacion(ubicacion);
+      if (nuevaCiudad.isEmpty || punto == null) {
         aviso(context, 'Selecciona un punto y una ciudad.');
         return;
       }
 
-      await _preferencias.guardarUbicacion(_uidActual, ubicacion);
+      _versionUbicacion++;
+      await _preferencias.guardarUbicacion(uid, ubicacion);
 
-      if (!mounted) return;
+      if (!mounted || uid != _uidActual) return;
 
       setState(() {
         _ciudad = nuevaCiudad;
         _sector = (ubicacion['sector'] ?? '').trim();
-        _latitud = nuevaLatitud;
-        _longitud = nuevaLongitud;
+        _latitud = punto.latitude;
+        _longitud = punto.longitude;
         _seccion = 0;
       });
     } catch (_) {

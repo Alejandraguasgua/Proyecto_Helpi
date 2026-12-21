@@ -3,15 +3,16 @@
 const { randomUUID } = require('node:crypto');
 
 class ErrorHelpi extends Error {
-  constructor(estado, mensaje) {
+  constructor(estado, mensaje, codigo = null) {
     super(mensaje);
     this.estado = estado;
+    if (codigo) this.code = codigo;
   }
 }
 
-function exigir(condicion, mensaje, estado = 400) {
+function exigir(condicion, mensaje, estado = 400, codigo = null) {
   if (!condicion) {
-    throw new ErrorHelpi(estado, mensaje);
+    throw new ErrorHelpi(estado, mensaje, codigo);
   }
 }
 
@@ -203,7 +204,13 @@ function calcularComision(montoCentavos, porcentaje = COMISION_PORCENTAJE) {
 }
 
 function dolares(centavos) {
-  return `USD ${((Number(centavos) || 0) / 100).toFixed(2)}`;
+  const n = Number(centavos) || 0;
+  const negativo = n < 0;
+  const abs = Math.abs(n);
+  const entero = Math.floor(abs / 100);
+  const decimales = String(Math.round(abs % 100)).padStart(2, '0');
+  const miles = String(entero).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return `${negativo ? '-' : ''}$${miles},${decimales}`;
 }
 
 /**
@@ -1432,14 +1439,14 @@ class ServicioHelpi {
     identificador,
     accion,
     motivo = '',
-    { esAdmin = false } = {},
+    { esAdmin = false, comisionPorcentajeEsperado } = {},
   ) {
     const resultado = await this.cambiarEstadoTransaccion(
       uid,
       identificador,
       accion,
       motivo,
-      { esAdmin },
+      { esAdmin, comisionPorcentajeEsperado },
     );
 
     this.correosPorCambioDeEstado(accion, resultado, uid);
@@ -1482,7 +1489,7 @@ class ServicioHelpi {
     identificador,
     accion,
     motivo = '',
-    { esAdmin = false } = {},
+    { esAdmin = false, comisionPorcentajeEsperado } = {},
   ) {
     const perfil = await this.perfil(uid);
     const { comisionPorcentaje } = await this.configuracion();
@@ -1571,6 +1578,22 @@ class ServicioHelpi {
           'No se puede aceptar esta solicitud.',
           403,
         );
+
+        // Si el frontend envió el porcentaje mostrado al prestador y cambió
+        // mientras tenía abierto el diálogo, exige una nueva confirmación.
+        if (
+          comisionPorcentajeEsperado !== undefined &&
+          comisionPorcentajeEsperado !== null &&
+          comisionPorcentajeEsperado !== ''
+        ) {
+          const esperado = Number(comisionPorcentajeEsperado);
+          exigir(
+            Number.isFinite(esperado) && Math.abs(esperado - comisionPorcentaje) < 0.001,
+            `La comisión vigente cambió a ${comisionPorcentaje}%. Revisa el nuevo cálculo y confirma nuevamente.`,
+            409,
+            'COMISION_ACTUALIZADA',
+          );
+        }
 
         // Se necesita saldo para cubrir la comisión que se retendrá.
         comision = calcularComision(solicitud.montoCentavos, comisionPorcentaje);
@@ -1800,6 +1823,7 @@ class ServicioHelpi {
            // Movimientos del saldo del prestador.
            if (accion === 'aceptar') {
              actualizada.comisionRetenidaCentavos = comision;
+             actualizada.comisionPorcentajeAplicada = comisionPorcentaje;
              actualizada.comisionPrestadorUid = uid;
              actualizada.comisionEstado = comision > 0 ? 'retenida' : null;
 
@@ -4526,6 +4550,21 @@ class ServicioHelpi {
       .slice(0, 50);
 
     const recargas = await this.listarTodo('recargas', 'uid', uid);
+    const acreditadas = recargas
+      .filter((r) => r.estado === 'acreditada')
+      .sort((a, b) =>
+        String(b.acreditadaEn || b.creada || '').localeCompare(
+          String(a.acreditadaEn || a.creada || ''),
+        ),
+      );
+    const ultimaAcreditada = acreditadas[0]
+      ? {
+          id: acreditadas[0].id,
+          montoCentavos:
+            acreditadas[0].montoPagadoCentavos ?? acreditadas[0].montoCentavos ?? 0,
+          acreditadaEn: acreditadas[0].acreditadaEn ?? acreditadas[0].creada ?? null,
+        }
+      : null;
 
     return {
       disponibleCentavos: billetera.disponibleCentavos ?? 0,
@@ -4535,25 +4574,27 @@ class ServicioHelpi {
       comisionPorcentaje: (await this.configuracion()).comisionPorcentaje,
       recargaMinimaCentavos: RECARGA_MINIMA_CENTAVOS,
       recargaMaximaCentavos: RECARGA_MAXIMA_CENTAVOS,
-      recargasPendientes: recargas.filter((r) => r.estado === 'pendiente').length,
+      recargasPendientes: recargas.filter(
+        (r) => r.estado === 'pendiente' || r.estado === 'en_procesamiento',
+      ).length,
+      ultimaRecargaAcreditada: ultimaAcreditada,
       movimientos,
     };
   }
 
   /**
-   * Prepara un cobro en Payphone para recargar saldo y devuelve el enlace
-   * del formulario de pago. El saldo se acredita solo cuando Payphone
-   * confirma el pago (ver confirmarRecargaPayphone), nunca antes.
+   * Prepara una sesión de Stripe Checkout (modo de prueba) para recargar saldo.
+   * El saldo se acredita únicamente cuando Stripe confirma el pago.
    */
   async crearRecarga(
     uid,
     montoCentavos,
     pasarela,
-    { appUrl, servidorUrl, correo } = {},
+    { appUrl, servidorUrl, correo, plataforma = 'web' } = {},
   ) {
     exigir(
       pasarela,
-      'Los pagos no están configurados en el servidor. En el .env pon PAGOS_MODO=prueba (tarjetas de prueba) o PAGOS_MODO=stripe con STRIPE_SECRET_KEY=sk_test_...',
+      'Las recargas no están disponibles en este momento.',
       503,
     );
     exigir(
@@ -4565,158 +4606,566 @@ class ServicioHelpi {
 
     await this.perfil(uid);
 
-    const app = String(appUrl || 'http://localhost:5000').replace(/\/+$/, '');
+    const origenPlataforma =
+      String(plataforma || 'web').trim().toLowerCase() === 'android'
+        ? 'android'
+        : 'web';
     const servidor = String(servidorUrl || 'http://localhost:3000').replace(/\/+$/, '');
 
-    // Identificador único y corto para Payphone (clientTransactionId).
+    // Identificador único de transacción para conciliar la recarga.
     const id = `HLP${Date.now().toString(36)}${randomUUID().slice(0, 6)}`.toUpperCase();
+    const cancelacionUrl = `${servidor}/api/stripe/cancelado?clientTransactionId=${encodeURIComponent(id)}`;
 
     const pago = await pasarela.preparar({
       clientTransactionId: id,
       montoCentavos,
-      // Payphone vuelve al servidor, que confirma el pago de inmediato
-      // (Payphone lo revierte si no se confirma en 5 minutos).
-      responseUrl: `${servidor}/api/payphone/respuesta`,
-      cancellationUrl: `${app}/?recarga=cancelada`,
+      responseUrl: `${servidor}/api/stripe/respuesta`,
+      cancellationUrl: cancelacionUrl,
       referencia: 'Recarga de saldo Helpi',
       correo: correo ?? null,
+      uid,
+      plataforma: origenPlataforma,
     });
 
     exigir(pago?.url, 'La pasarela de pago no devolvió el enlace de pago.', 502);
 
+    const ahoraIso = this.reloj().toISOString();
     await this.almacen.set(`recargas/${id}`, {
       id,
       uid,
       montoCentavos,
-      pasarela: pasarela.modo ?? 'payphone',
+      moneda: 'usd',
+      plataforma: origenPlataforma,
+      pasarela: pasarela.modo ?? 'stripe',
       paymentId: pago.paymentId ?? null,
+      sessionId: pago.paymentId ?? null,
       estado: 'pendiente',
-      creada: this.reloj().toISOString(),
+      creada: ahoraIso,
+      actualizadaEn: ahoraIso,
     });
 
-    return { id, url: pago.url, urlApp: pago.urlApp ?? null };
+    return {
+      id,
+      sessionId: pago.paymentId ?? null,
+      plataforma: origenPlataforma,
+      url: pago.url,
+      urlApp: pago.urlApp ?? null,
+    };
   }
 
   /**
-   * Payphone redirige aquí después del pago con `id` (transacción) y
-   * `clientTransactionId`. Se confirma con Payphone y, si está aprobado,
-   * se acredita el saldo. Es idempotente: recargar la página no suma dos veces.
+   * Función única de evaluación y acreditación idempotente de recargas de Stripe.
+   * Reutilizada por el retorno del navegador, el webhook oficial y la sincronización manual.
    */
-  async confirmarRecargaPayphone(idTransaccion, clientTransactionId, pasarela) {
+  async procesarEstadoRecargaDesdeStripe(
+    clientTransactionId,
+    respuesta,
+    { pasarela = null, origen = 'retorno' } = {},
+  ) {
     const id = String(clientTransactionId || '').trim();
-    // Payphone y la pasarela de prueba usan ids numéricos; Stripe usa texto
-    // (cs_test_...). Cada pasarela puede indicar qué ids acepta.
+    if (!id || !respuesta) {
+      return { acreditada: false, motivo: 'datos_invalidos', estado: null };
+    }
+
+    const recarga = await this.almacen.get(`recargas/${id}`);
+    if (!recarga) {
+      return { acreditada: false, motivo: 'no_existe', estado: null };
+    }
+
+    if (recarga.estado === 'acreditada') {
+      return {
+        acreditada: false,
+        motivo: 'ya_acreditada',
+        estado: 'acreditada',
+        recargaId: id,
+        plataforma: recarga.plataforma ?? 'web',
+      };
+    }
+
+    const ahoraIso = this.reloj().toISOString();
+    const sessionIdRegistrada = recarga.sessionId ?? recarga.paymentId ?? null;
+    const sessionIdRecibida = respuesta.sessionId ? String(respuesta.sessionId) : null;
+
+    // 1) Validar que la sesión corresponda a la recarga (si ya tenemos sessionId registrada).
+    if (
+      sessionIdRegistrada &&
+      sessionIdRecibida &&
+      sessionIdRegistrada !== sessionIdRecibida
+    ) {
+      await this.almacen.set(`recargas/${id}`, {
+        ...recarga,
+        estado: 'requiere_revision',
+        mensajePasarela: 'Identificador de sesión no coincide con la recarga.',
+        actualizadaEn: ahoraIso,
+      });
+      return {
+        acreditada: false,
+        motivo: 'sesion_no_coincide',
+        estado: 'requiere_revision',
+        recargaId: id,
+        plataforma: recarga.plataforma ?? 'web',
+      };
+    }
+
+    // 2) Validar clientTransactionId y propietario.
+    if (
+      respuesta.clientTransactionId &&
+      String(respuesta.clientTransactionId) !== id
+    ) {
+      await this.almacen.set(`recargas/${id}`, {
+        ...recarga,
+        estado: 'requiere_revision',
+        mensajePasarela: 'Referencia de recarga no coincide.',
+        actualizadaEn: ahoraIso,
+      });
+      return {
+        acreditada: false,
+        motivo: 'referencia_no_coincide',
+        estado: 'requiere_revision',
+        recargaId: id,
+        plataforma: recarga.plataforma ?? 'web',
+      };
+    }
+
+    if (respuesta.uidMetadata && String(respuesta.uidMetadata) !== recarga.uid) {
+      await this.almacen.set(`recargas/${id}`, {
+        ...recarga,
+        estado: 'requiere_revision',
+        mensajePasarela: 'El propietario de la sesión no coincide.',
+        actualizadaEn: ahoraIso,
+      });
+      return {
+        acreditada: false,
+        motivo: 'usuario_no_coincide',
+        estado: 'requiere_revision',
+        recargaId: id,
+        plataforma: recarga.plataforma ?? 'web',
+      };
+    }
+
+    // 3) Nunca acreditar pagos en modo producción (livemode=true).
+    if (respuesta.livemode === true) {
+      await this.almacen.set(`recargas/${id}`, {
+        ...recarga,
+        estado: 'requiere_revision',
+        mensajePasarela: 'Se bloqueó una sesión fuera del modo de prueba.',
+        actualizadaEn: ahoraIso,
+      });
+      return {
+        acreditada: false,
+        motivo: 'entorno_no_permitido',
+        estado: 'requiere_revision',
+        recargaId: id,
+        plataforma: recarga.plataforma ?? 'web',
+      };
+    }
+
+    // Determinar estado real informado por Stripe.
+    const estadoNormalizado =
+      respuesta.estadoNormalizado ??
+      (respuesta.statusCode === 3 && respuesta.transactionStatus === 'Approved'
+        ? 'acreditable'
+        : respuesta.transactionStatus === 'Pending'
+        ? 'en_procesamiento'
+        : respuesta.transactionStatus === 'Expired'
+        ? 'vencida'
+        : 'rechazada');
+
+    if (estadoNormalizado === 'pendiente' || estadoNormalizado === 'en_procesamiento') {
+      const nuevoEstado =
+        estadoNormalizado === 'en_procesamiento' ? 'en_procesamiento' : 'pendiente';
+      if (recarga.estado !== nuevoEstado) {
+        await this.almacen.set(`recargas/${id}`, {
+          ...recarga,
+          estado: nuevoEstado,
+          sessionId: sessionIdRecibida ?? sessionIdRegistrada,
+          mensajePasarela: respuesta.message ?? null,
+          actualizadaEn: ahoraIso,
+        });
+      }
+      return {
+        acreditada: false,
+        motivo: nuevoEstado === 'en_procesamiento' ? 'en_procesamiento' : 'pendiente',
+        estado: nuevoEstado,
+        recargaId: id,
+        plataforma: recarga.plataforma ?? 'web',
+      };
+    }
+
+    if (estadoNormalizado === 'vencida' || estadoNormalizado === 'rechazada') {
+      const nuevoEstado = estadoNormalizado === 'vencida' ? 'vencida' : 'rechazada';
+      await this.almacen.set(`recargas/${id}`, {
+        ...recarga,
+        estado: nuevoEstado,
+        sessionId: sessionIdRecibida ?? sessionIdRegistrada,
+        transaccionId: respuesta.transactionId ?? sessionIdRecibida ?? null,
+        mensajePasarela: respuesta.message ?? respuesta.transactionStatus ?? null,
+        actualizadaEn: ahoraIso,
+      });
+      return {
+        acreditada: false,
+        motivo: nuevoEstado === 'vencida' ? 'vencida' : 'no_aprobada',
+        estado: nuevoEstado,
+        recargaId: id,
+        plataforma: recarga.plataforma ?? 'web',
+      };
+    }
+
+    // 4) Para acreditar: validar moneda USD y monto exacto.
+    const moneda = String(respuesta.currency || 'usd').toLowerCase();
+    if (moneda !== 'usd') {
+      await this.almacen.set(`recargas/${id}`, {
+        ...recarga,
+        estado: 'requiere_revision',
+        mensajePasarela: `Moneda inválida recibida desde Stripe: ${moneda}.`,
+        actualizadaEn: ahoraIso,
+      });
+      return {
+        acreditada: false,
+        motivo: 'moneda_invalida',
+        estado: 'requiere_revision',
+        recargaId: id,
+        plataforma: recarga.plataforma ?? 'web',
+      };
+    }
+
+    const monto = Number(respuesta.amount);
+    if (!Number.isInteger(monto) || monto <= 0 || monto !== recarga.montoCentavos) {
+      await this.almacen.set(`recargas/${id}`, {
+        ...recarga,
+        estado: 'requiere_revision',
+        mensajePasarela: 'El monto pagado en Stripe no coincide con el monto solicitado.',
+        actualizadaEn: ahoraIso,
+      });
+      return {
+        acreditada: false,
+        motivo: 'monto_no_coincide',
+        estado: 'requiere_revision',
+        recargaId: id,
+        plataforma: recarga.plataforma ?? 'web',
+      };
+    }
+
+    // 5) Acreditación atómica e idempotente en Firestore.
+    return this.almacen
+      .atomic(async (t) => {
+        const actual = await t.get(`recargas/${id}`);
+        if (actual?.estado === 'acreditada') {
+          return {
+            acreditada: false,
+            motivo: 'ya_acreditada',
+            estado: 'acreditada',
+            recargaId: id,
+            plataforma: (actual ?? recarga).plataforma ?? 'web',
+          };
+        }
+
+        const billetera =
+          (await t.get(`billeteras/${recarga.uid}`)) ?? billeteraVacia(recarga.uid);
+        const instanteIso = this.reloj().toISOString();
+        const nombrePasarela = pasarela?.nombre ?? 'Stripe';
+
+        this.registrarMovimientoBilletera(t, billetera, {
+          tipo: 'recarga',
+          idMovimiento: `recarga_${id}`,
+          referencia: id,
+          autorizacion: respuesta.authorizationCode ?? null,
+          medioPago: respuesta.cardBrand
+            ? `${respuesta.cardBrand} •••• ${respuesta.lastDigits ?? ''}`.trim()
+            : nombrePasarela,
+          disponible: monto,
+          recargado: monto,
+          montoCentavos: monto,
+          descripcion: `Recarga de saldo con ${nombrePasarela}${
+            respuesta.cardBrand
+              ? ` (${respuesta.cardBrand} ${respuesta.lastDigits ?? ''})`.replace(' )', ')')
+              : ''
+          }`,
+          ahoraIso: instanteIso,
+        });
+
+        t.set(`recargas/${id}`, {
+          ...(actual ?? recarga),
+          estado: 'acreditada',
+          montoPagadoCentavos: monto,
+          moneda: 'usd',
+          sessionId: sessionIdRecibida ?? sessionIdRegistrada,
+          transaccionId: respuesta.transactionId ?? sessionIdRecibida ?? null,
+          autorizacion: respuesta.authorizationCode ?? null,
+          origenConfirmacion: origen,
+          acreditadaEn: instanteIso,
+          actualizadaEn: instanteIso,
+        });
+
+        return {
+          acreditada: true,
+          montoCentavos: monto,
+          recargaId: id,
+          estado: 'acreditada',
+          plataforma: (actual ?? recarga).plataforma ?? 'web',
+        };
+      })
+      .then((resultado) => {
+        if (resultado.acreditada) {
+          const nombrePasarela = pasarela?.nombre ?? 'Stripe';
+          this.correoAUsuario(
+            recarga.uid,
+            'Comprobante de recarga',
+            `<p>Recargaste <b>${dolares(monto)}</b> a tu saldo de Helpi.</p>` +
+              `<p>N.º de comprobante: ${id}<br>Autorización: ${respuesta.authorizationCode ?? '—'}<br>` +
+              `Medio de pago: ${respuesta.cardBrand ?? nombrePasarela} ${respuesta.lastDigits ?? ''}</p>`,
+          );
+        }
+        return resultado;
+      });
+  }
+
+  /**
+   * Stripe redirige aquí después del pago con `id` (sesión Checkout) y
+   * `clientTransactionId`. Se consulta directamente a Stripe y se acredita
+   * de forma atómica e idempotente.
+   */
+  async confirmarRecarga(
+    idTransaccion,
+    clientTransactionId,
+    pasarela,
+    { origen = 'retorno' } = {},
+  ) {
+    const id = String(clientTransactionId || '').trim();
     const texto = String(idTransaccion ?? '').trim();
     const idValido =
       typeof pasarela?.idTransaccionValido === 'function'
         ? pasarela.idTransaccionValido(texto)
-        : /^[1-9][0-9]{0,15}$/.test(texto);
-    const transaccion = /^[0-9]+$/.test(texto) ? Number(texto) : texto;
+        : /^cs_test_[A-Za-z0-9_]+$/.test(texto);
 
     if (!pasarela || !id || !idValido) {
-      return { acreditada: false, motivo: 'datos_invalidos' };
+      return { acreditada: false, motivo: 'datos_invalidos', estado: null };
     }
 
     const recarga = await this.almacen.get(`recargas/${id}`);
-    if (!recarga) return { acreditada: false, motivo: 'no_existe' };
+    if (!recarga) {
+      return { acreditada: false, motivo: 'no_existe', estado: null };
+    }
     if (recarga.estado === 'acreditada') {
-      return { acreditada: false, motivo: 'ya_acreditada' };
-    }
-
-    const respuesta = await pasarela.confirmar(transaccion, id);
-    const aprobada =
-      respuesta?.statusCode === 3 &&
-      respuesta?.transactionStatus === 'Approved' &&
-      String(respuesta?.clientTransactionId) === id;
-
-    if (!aprobada) {
-      await this.almacen.set(`recargas/${id}`, {
-        ...recarga,
-        estado: 'rechazada',
-        transaccionPayphone: transaccion,
-        mensajePayphone: respuesta?.message ?? respuesta?.transactionStatus ?? null,
-      });
-      return { acreditada: false, motivo: 'no_aprobada' };
-    }
-
-    const monto = Number(respuesta.amount);
-    exigir(
-      Number.isInteger(monto) && monto > 0,
-      'La pasarela de pago devolvió un monto no válido.',
-      502,
-    );
-
-    return this.almacen.atomic(async (t) => {
-      const actual = await t.get(`recargas/${id}`);
-      if (actual?.estado === 'acreditada') {
-        return { acreditada: false, motivo: 'ya_acreditada' };
-      }
-
-      const billetera =
-        (await t.get(`billeteras/${recarga.uid}`)) ?? billeteraVacia(recarga.uid);
-      const ahoraIso = this.reloj().toISOString();
-
-      this.registrarMovimientoBilletera(t, billetera, {
-        tipo: 'recarga',
-        idMovimiento: `recarga_${id}`,
-        referencia: id,
-        autorizacion: respuesta.authorizationCode ?? null,
-        medioPago: respuesta.cardBrand
-          ? `${respuesta.cardBrand} •••• ${respuesta.lastDigits ?? ''}`.trim()
-          : (pasarela.nombre ?? 'Payphone'),
-        disponible: monto,
-        recargado: monto,
-        montoCentavos: monto,
-        descripcion: `Recarga de saldo con ${pasarela.nombre ?? 'Payphone'}${
-          respuesta.cardBrand ? ` (${respuesta.cardBrand} ${respuesta.lastDigits ?? ''})`.replace(' )', ')') : ''
-        }`,
-        ahoraIso,
-      });
-
-      t.set(`recargas/${id}`, {
-        ...(actual ?? recarga),
+      return {
+        acreditada: false,
+        motivo: 'ya_acreditada',
         estado: 'acreditada',
-        montoPagadoCentavos: monto,
-        transaccionPayphone: transaccion,
-        autorizacion: respuesta.authorizationCode ?? null,
-        acreditadaEn: ahoraIso,
-      });
+        recargaId: id,
+        plataforma: recarga.plataforma ?? 'web',
+      };
+    }
 
-      return { acreditada: true, montoCentavos: monto };
-    }).then((resultado) => {
-      if (resultado.acreditada) {
-        this.correoAUsuario(
-          recarga.uid,
-          'Comprobante de recarga',
-          `<p>Recargaste <b>${dolares(monto)}</b> a tu saldo de Helpi.</p>` +
-            `<p>N.º de comprobante: ${id}<br>Autorización: ${respuesta.authorizationCode ?? '—'}<br>` +
-            `Medio de pago: ${respuesta.cardBrand ?? pasarela.nombre ?? 'Payphone'} ${respuesta.lastDigits ?? ''}</p>`,
-        );
-      }
-      return resultado;
+    const respuesta = await pasarela.confirmar(texto, id);
+    return this.procesarEstadoRecargaDesdeStripe(id, respuesta, {
+      pasarela,
+      origen,
     });
   }
 
   /**
-   * Marca como vencidas las recargas que quedaron sin pagar (el formulario de
-   * Payphone vence a los 10 minutos) y devuelve el saldo al día.
+   * Marca una recarga como cancelada cuando el usuario cancela explícitamente en Stripe,
+   * verificando primero en Stripe que no haya sido pagada.
    */
-  async sincronizarRecargas(uid) {
-    const limite = this.reloj().getTime() - 20 * 60 * 1000;
+  async marcarRecargaCancelada(clientTransactionId, pasarela = null) {
+    const id = String(clientTransactionId || '').trim();
+    if (!id) return { estado: 'cancelada', plataforma: 'web', recargaId: null };
 
-    for (const recarga of await this.listarTodo('recargas', 'uid', uid)) {
-      if (
-        recarga.estado === 'pendiente' &&
-        new Date(recarga.creada).getTime() < limite
-      ) {
-        await this.almacen.set(`recargas/${recarga.id}`, {
-          ...recarga,
-          estado: 'vencida',
+    const recarga = await this.almacen.get(`recargas/${id}`);
+    if (!recarga) {
+      return { estado: 'cancelada', plataforma: 'web', recargaId: id };
+    }
+    if (recarga.estado === 'acreditada') {
+      return {
+        estado: 'acreditada',
+        plataforma: recarga.plataforma ?? 'web',
+        recargaId: id,
+      };
+    }
+
+    const sessionId = recarga.sessionId ?? recarga.paymentId ?? null;
+    if (pasarela && sessionId) {
+      try {
+        const verificacion = await this.confirmarRecarga(sessionId, id, pasarela, {
+          origen: 'cancelacion_verificada',
         });
+        if (verificacion.acreditada || verificacion.estado === 'acreditada') {
+          return {
+            estado: 'acreditada',
+            plataforma: recarga.plataforma ?? 'web',
+            recargaId: id,
+          };
+        }
+      } catch (_) {
+        // Si no se puede consultar Stripe en este instante, igual registramos la cancelación.
       }
     }
 
-    return this.obtenerBilletera(uid);
+    const ahoraIso = this.reloj().toISOString();
+    await this.almacen.set(`recargas/${id}`, {
+      ...recarga,
+      estado: 'cancelada',
+      canceladaEn: ahoraIso,
+      actualizadaEn: ahoraIso,
+    });
+
+    return {
+      estado: 'cancelada',
+      plataforma: recarga.plataforma ?? 'web',
+      recargaId: id,
+    };
+  }
+
+  /**
+   * Procesa un evento oficial ya verificado criptográficamente del webhook de Stripe.
+   */
+  async procesarEventoWebhookStripe(evento, pasarela = null) {
+    const tipo = String(evento?.type || '');
+    const sesion = evento?.data?.object;
+    if (!sesion || typeof sesion !== 'object') {
+      return { ignorado: true, tipo };
+    }
+
+    const recargaId = String(
+      sesion.client_reference_id || sesion.metadata?.clientTransactionId || '',
+    ).trim();
+    if (!recargaId) {
+      return { ignorado: true, tipo, motivo: 'sin_referencia' };
+    }
+
+    if (
+      tipo === 'checkout.session.completed' ||
+      tipo === 'checkout.session.async_payment_succeeded'
+    ) {
+      const normalizada =
+        typeof pasarela?.normalizarSesion === 'function'
+          ? pasarela.normalizarSesion(sesion, recargaId)
+          : {
+              sessionId: sesion.id,
+              clientTransactionId: recargaId,
+              uidMetadata: sesion.metadata?.uid ?? null,
+              amount: sesion.amount_total,
+              currency: String(sesion.currency || 'usd').toLowerCase(),
+              livemode: Boolean(sesion.livemode),
+              estadoNormalizado:
+                sesion.payment_status === 'paid'
+                  ? 'acreditable'
+                  : 'en_procesamiento',
+              transactionId:
+                typeof sesion.payment_intent === 'string'
+                  ? sesion.payment_intent
+                  : sesion.payment_intent?.id ?? sesion.id,
+            };
+
+      return this.procesarEstadoRecargaDesdeStripe(recargaId, normalizada, {
+        pasarela,
+        origen: `webhook:${tipo}`,
+      });
+    }
+
+    if (tipo === 'checkout.session.async_payment_failed') {
+      return this.procesarEstadoRecargaDesdeStripe(
+        recargaId,
+        {
+          sessionId: sesion.id,
+          clientTransactionId: recargaId,
+          uidMetadata: sesion.metadata?.uid ?? null,
+          livemode: Boolean(sesion.livemode),
+          estadoNormalizado: 'rechazada',
+          message: 'El pago asíncrono falló en Stripe.',
+        },
+        { pasarela, origen: `webhook:${tipo}` },
+      );
+    }
+
+    if (tipo === 'checkout.session.expired') {
+      return this.procesarEstadoRecargaDesdeStripe(
+        recargaId,
+        {
+          sessionId: sesion.id,
+          clientTransactionId: recargaId,
+          uidMetadata: sesion.metadata?.uid ?? null,
+          livemode: Boolean(sesion.livemode),
+          estadoNormalizado: 'vencida',
+          message: 'La sesión de Stripe Checkout venció.',
+        },
+        { pasarela, origen: `webhook:${tipo}` },
+      );
+    }
+
+    return { ignorado: true, tipo };
+  }
+
+  /**
+   * Consulta en Stripe el estado real de las recargas pendientes o en procesamiento
+   * del usuario y devuelve el saldo y resumen actualizados.
+   * Nunca marca una recarga con sesión de Stripe como vencida solo por tiempo
+   * sin consultar primero a Stripe.
+   */
+  async sincronizarRecargas(uid, pasarela = null) {
+    const recargas = await this.listarTodo('recargas', 'uid', uid);
+    const resumen = {
+      revisadas: 0,
+      acreditadasAhora: 0,
+      enProceso: 0,
+      canceladas: 0,
+      rechazadas: 0,
+      vencidas: 0,
+    };
+
+    const limiteLegado = this.reloj().getTime() - 24 * 60 * 60 * 1000;
+
+    for (const recarga of recargas) {
+      if (recarga.estado !== 'pendiente' && recarga.estado !== 'en_procesamiento') {
+        continue;
+      }
+
+      const sessionId = recarga.sessionId ?? recarga.paymentId ?? null;
+      if (pasarela && sessionId && pasarela.idTransaccionValido?.(sessionId)) {
+        resumen.revisadas += 1;
+        try {
+          const resultado = await this.confirmarRecarga(
+            sessionId,
+            recarga.id,
+            pasarela,
+            { origen: 'sincronizacion' },
+          );
+          if (resultado.acreditada) {
+            resumen.acreditadasAhora += 1;
+          } else if (
+            resultado.estado === 'pendiente' ||
+            resultado.estado === 'en_procesamiento'
+          ) {
+            resumen.enProceso += 1;
+          } else if (resultado.estado === 'cancelada') {
+            resumen.canceladas += 1;
+          } else if (resultado.estado === 'rechazada') {
+            resumen.rechazadas += 1;
+          } else if (resultado.estado === 'vencida') {
+            resumen.vencidas += 1;
+          }
+        } catch (error) {
+          // Error temporal de red al consultar Stripe: no marcar como fallida ni vencida.
+          resumen.enProceso += 1;
+        }
+      } else if (!sessionId && new Date(recarga.creada).getTime() < limiteLegado) {
+        // Solo registros históricos antiguos sin sesión de Stripe asociada (>24h).
+        await this.almacen.set(`recargas/${recarga.id}`, {
+          ...recarga,
+          estado: 'vencida',
+          actualizadaEn: this.reloj().toISOString(),
+        });
+        resumen.vencidas += 1;
+      } else {
+        resumen.enProceso += 1;
+      }
+    }
+
+    const billetera = await this.obtenerBilletera(uid);
+    return {
+      ...billetera,
+      resumenSincronizacion: resumen,
+    };
   }
 
   /** El administrador suma o resta saldo (cortesía, corrección, pruebas). */

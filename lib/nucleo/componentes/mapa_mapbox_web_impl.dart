@@ -75,6 +75,9 @@ external void _helpiActualizarMarcadoresWeb(
   String? seleccionadoId,
 );
 
+@JS('helpiRutaWeb')
+external JSBoolean _helpiRutaWeb(String id, String datos);
+
 @JS('helpiDestruirMapaWeb')
 external void _helpiDestruirMapaWeb(String id);
 
@@ -114,6 +117,16 @@ class ControladorMapaMapboxWeb {
       }
     } catch (_) {}
     return null;
+  }
+
+  bool mostrarRuta(
+    List<double> destino,
+    List<double>? origen,
+    List<List<double>> camino,
+  ) {
+    final id = _idMapa;
+    if (id == null) return false;
+    return _helpiRutaWeb(id, jsonEncode([destino, origen, camino])).toDart;
   }
 
   void ajustarZoom(double delta) {

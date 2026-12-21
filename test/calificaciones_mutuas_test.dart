@@ -321,7 +321,7 @@ void main() {
         const Key('boton_calificar_historial_serv_hist_1'),
       );
       expect(botonHistorial, findsOneWidget);
-      expect(find.text('Calificar al solicitante'), findsOneWidget);
+      expect(find.text('Calificar'), findsOneWidget);
 
       await tester.ensureVisible(botonHistorial);
       await tester.tap(botonHistorial);
@@ -332,8 +332,8 @@ void main() {
       await tester.tap(find.byKey(const Key('boton_enviar_calificacion')));
       await tester.pumpAndSettle();
 
-      expect(find.text('Tu calificación'), findsOneWidget);
       expect(botonHistorial, findsNothing);
+      expect(find.text('Instalación de Wi-Fi'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

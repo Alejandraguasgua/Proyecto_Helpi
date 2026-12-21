@@ -1,63 +1,134 @@
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../funcionalidades/solicitudes/presentacion/pantalla_ruta.dart';
+import 'cliente_api.dart';
+import 'coordenadas.dart';
 
-/// Tiempo estimado de llegada y ruta dentro de la app.
-///
-/// El tiempo es una estimación para ciudad: la distancia en línea recta se
-/// multiplica por 1,35 (las calles no son rectas) y se divide para una
-/// velocidad promedio de 25 km/h. La ruta exacta la calcula el servidor (OSRM).
-class RutasMapa {
-  RutasMapa._();
+typedef Recorrido = ({List<LatLng> puntos, int metros, int segundos});
 
-  static const _factorCalles = 1.35;
-  static const _velocidadCiudadKmh = 25.0;
+abstract final class RutasMapa {
+  static LatLng? coordenadas(Object? ubicacion) => puntoUbicacion(ubicacion);
 
-  static int minutosEstimados(double km) {
-    final minutos = (km * _factorCalles / _velocidadCiudadKmh * 60).round();
-    return minutos < 2 ? 2 : minutos;
+  static String direccion(Map<String, dynamic> servicio) {
+    final ubicacion = servicio['ubicacion'];
+    final calle =
+        servicio['direccion'] ??
+        (ubicacion is Map ? ubicacion['direccion'] : null);
+    return [
+          calle,
+          if ('${calle ?? ''}'.trim().isEmpty) servicio['sector'],
+          servicio['ciudad'],
+        ]
+        .whereType<String>()
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toSet()
+        .join(', ');
   }
 
-  static String textoTiempo(double km) {
-    final minutos = minutosEstimados(km);
-    if (minutos < 60) return '≈ $minutos min en auto';
-
-    final horas = minutos ~/ 60;
-    final resto = minutos % 60;
-    return resto == 0 ? '≈ $horas h en auto' : '≈ $horas h $resto min en auto';
-  }
-
-  /// Lee {latitud, longitud} del campo `ubicacion` de una solicitud.
-  static ({double latitud, double longitud})? coordenadas(Object? ubicacion) {
-    if (ubicacion is! Map) return null;
-
-    final latitud = ubicacion['latitud'];
-    final longitud = ubicacion['longitud'];
-    if (latitud is! num || longitud is! num) return null;
-
-    return (latitud: latitud.toDouble(), longitud: longitud.toDouble());
-  }
-
-  /// Abre la ruta DENTRO de la app (mapa con el camino por calles).
-  /// Si no se da el origen, se usa la zona de búsqueda guardada en Inicio.
   static Future<void> abrirComoLlegar(
-    BuildContext context, {
-    required double latitud,
-    required double longitud,
-    String titulo = 'Cómo llegar',
-    double? origenLatitud,
-    double? origenLongitud,
-  }) {
-    return Navigator.of(context).push<void>(
+    BuildContext context,
+    Map<String, dynamic> servicio,
+  ) async {
+    final destino = coordenadas(servicio['ubicacion']);
+    if (destino == null) return;
+    final auth = Firebase.apps.isEmpty ? null : FirebaseAuth.instance;
+    final cambios = auth?.authStateChanges().map((u) => u?.uid).distinct();
+    await Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
-        builder: (_) => PantallaRuta(
-          destinoLatitud: latitud,
-          destinoLongitud: longitud,
-          titulo: titulo,
-          origenLatitud: origenLatitud,
-          origenLongitud: origenLongitud,
+        builder: (_) => StreamBuilder<String?>(
+          initialData: auth?.currentUser?.uid,
+          stream: cambios,
+          builder: (_, sesion) => PantallaRuta(
+            key: ValueKey(sesion.data),
+            uid: sesion.data,
+            destino: destino,
+            titulo: '${servicio['titulo'] ?? 'Servicio'}',
+            direccion: direccion(servicio),
+          ),
         ),
       ),
     );
+  }
+
+  static Future<Recorrido?> calcular(
+    LatLng origen,
+    LatLng destino, {
+    ClienteApi? api,
+  }) async {
+    final respuesta = await (api ?? ClienteApi()).enviar(
+      'GET',
+      '/ruta',
+      permitirReintento: false,
+      consulta: {
+        'origenLat': '${origen.latitude}',
+        'origenLng': '${origen.longitude}',
+        'destinoLat': '${destino.latitude}',
+        'destinoLng': '${destino.longitude}',
+      },
+    );
+    if (respuesta['_sinConexion'] == true) {
+      throw const ErrorApiHelpi(mensaje: 'Sin conexión', esErrorConexion: true);
+    }
+    final datos = respuesta['datos'];
+    // El servidor también devuelve estimaciones "linea_recta" si falla OSRM.
+    if (datos is! Map || datos['fuente'] != 'osrm') return null;
+    final geometria = datos['puntos'];
+    final metros = datos['distanciaMetros'];
+    final segundos = datos['duracionSegundos'];
+    if (geometria is! List ||
+        geometria.length < 2 ||
+        metros is! num ||
+        !metros.isFinite ||
+        metros < 0 ||
+        segundos is! num ||
+        !segundos.isFinite ||
+        segundos < 0) {
+      return null;
+    }
+    final puntos = <LatLng>[];
+    for (final par in geometria) {
+      if (par is! List || par.length < 2) return null;
+      final punto = leerPunto(par[0], par[1]);
+      if (punto == null) return null;
+      puntos.add(punto);
+    }
+    return (puntos: puntos, metros: metros.round(), segundos: segundos.round());
+  }
+
+  static Uri googleMaps(LatLng destino, {LatLng? origenManual}) =>
+      Uri.https('www.google.com', '/maps/dir/', {
+        'api': '1',
+        'destination': '${destino.latitude},${destino.longitude}',
+        'travelmode': 'driving',
+        if (origenManual != null)
+          'origin': '${origenManual.latitude},${origenManual.longitude}'
+        else
+          'dir_action': 'navigate',
+      });
+
+  static Future<bool> abrirGoogleMaps(
+    Uri url, {
+    Future<bool> Function(Uri, LaunchMode)? lanzar,
+  }) async {
+    for (final modo in [
+      if (!kIsWeb) LaunchMode.externalApplication,
+      LaunchMode.platformDefault,
+    ]) {
+      try {
+        final abierto =
+            await (lanzar?.call(url, modo) ??
+                launchUrl(url, mode: modo, webOnlyWindowName: '_blank'));
+        if (abierto) return true;
+      } catch (_) {
+        // El navegador puede seguir disponible si falla la aplicación externa.
+      }
+    }
+    return false;
   }
 }

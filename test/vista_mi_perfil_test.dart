@@ -232,7 +232,7 @@ void main() {
 
       // Tarjeta Mi saldo interactiva con saldo disponible
       expect(find.text('Mi saldo'), findsOneWidget);
-      expect(find.text('\$18.50'), findsOneWidget);
+      expect(find.text('\$18,50'), findsOneWidget);
       await tester.ensureVisible(find.text('Mi saldo'));
       await tester.tap(find.text('Mi saldo'));
       expect(saldoTocado, isTrue);

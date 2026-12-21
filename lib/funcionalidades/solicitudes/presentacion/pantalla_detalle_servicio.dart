@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import '../../../nucleo/componentes/componentes_helpi.dart';
 import '../../../nucleo/servicios/rutas_mapa.dart';
 import '../../../nucleo/tema/colores_app.dart';
+import '../../billetera/datos/estado_saldo.dart';
+import '../../billetera/datos/repositorio_billetera.dart';
 import '../../chat/presentacion/pantalla_chat.dart';
 import '../../inicio/presentacion/pantalla_perfil_prestador.dart';
 import '../datos/repositorio_solicitudes.dart';
@@ -451,9 +453,11 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
         case 'confirmar':
           mensajeExito = '¡Servicio completado con éxito!';
           ofrecerCalificacion = true;
+          EstadoSaldoHelpi.instancia.notificarCambio();
           break;
         case 'cancelar':
           mensajeExito = 'El servicio ha sido cancelado.';
+          EstadoSaldoHelpi.instancia.notificarCambio();
           break;
         default:
           mensajeExito = 'Operación realizada correctamente.';
@@ -958,7 +962,7 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
     final finalizacionSolicitada = servicio['finalizacionSolicitada'] == true;
 
     final centavos = (servicio['montoCentavos'] as num?) ?? 0;
-    final monto = (centavos / 100).toStringAsFixed(2);
+    final montoFormateado = RepositorioBilletera.dolares(centavos);
     final categoria = servicio['categoria']?.toString() ?? 'Servicio';
 
     final puedeCancelar =
@@ -996,7 +1000,7 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
                   Text(
-                    'USD $monto',
+                    montoFormateado,
                     style: const TextStyle(
                       fontSize: 20,
                       fontWeight: FontWeight.w800,
@@ -1091,15 +1095,10 @@ class _EstadoPantallaDetalleServicio extends State<PantallaDetalleServicio> {
                     ),
                     // Ruta dentro de la app para quien atiende el servicio.
                     if (esPrestador || !esParticipante)
-                      if (RutasMapa.coordenadas(servicio['ubicacion'])
-                          case final punto?)
+                      if (RutasMapa.coordenadas(servicio['ubicacion']) != null)
                         TextButton.icon(
-                          onPressed: () => RutasMapa.abrirComoLlegar(
-                            context,
-                            latitud: punto.latitud,
-                            longitud: punto.longitud,
-                            titulo: '${servicio['titulo'] ?? 'Cómo llegar'}',
-                          ),
+                          onPressed: () =>
+                              RutasMapa.abrirComoLlegar(context, servicio),
                           icon: const Icon(Icons.directions_outlined, size: 18),
                           label: const Text('Cómo llegar'),
                         ),

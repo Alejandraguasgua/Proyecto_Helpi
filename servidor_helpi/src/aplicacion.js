@@ -14,21 +14,21 @@ const {
 } = require('./dominio');
 
 const integraciones = require('./integraciones');
-const { crearPasarelaPayphone } = require('./pagos_payphone');
-const { crearPasarelaPrueba } = require('./pagos_prueba');
 const { crearPasarelaStripe } = require('./pagos_stripe');
 
 /**
- * PAGOS_MODO en el .env:
- *   prueba  → página de pago propia con tarjetas de prueba
- *   stripe  → Stripe en modo de prueba (STRIPE_SECRET_KEY=sk_test_...)
- *   (vacío) → Payphone, si PAYPHONE_TOKEN y PAYPHONE_STORE_ID están configurados
+ * Stripe en modo de prueba es la única pasarela operativa de Helpi.
+ * Requiere STRIPE_SECRET_KEY=sk_test_... y PAGOS_MODO=stripe (o vacío).
  */
 function elegirPasarela() {
-  const modo = String(process.env.PAGOS_MODO || '').trim().toLowerCase();
-  if (modo === 'prueba') return crearPasarelaPrueba();
-  if (modo === 'stripe') return crearPasarelaStripe();
-  return crearPasarelaPayphone();
+  const modo = String(process.env.PAGOS_MODO || 'stripe').trim().toLowerCase();
+  if (modo !== 'stripe') {
+    console.warn(
+      `PAGOS_MODO="${modo}" no es compatible; solo se permite Stripe en modo de prueba. Las recargas quedan desactivadas.`,
+    );
+    return null;
+  }
+  return crearPasarelaStripe();
 }
 const { crearCorreo, crearSms } = require('./mensajeria');
 const { crearRuteador } = require('./rutas');
@@ -48,11 +48,6 @@ function crearAplicacion({
   const servicio = new ServicioHelpi(almacen, undefined, { correo, sms });
 
   aplicacion.disable('x-powered-by');
-
-  // Página de pago del modo de prueba (solo existe con PAGOS_MODO=prueba).
-  // Va ANTES del filtro de orígenes: es una página del propio servidor y su
-  // formulario se envía desde localhost:3000, no desde la app.
-  pasarela?.registrarRutas?.(aplicacion, express);
 
   const origenes = (
     process.env.CORS_ORIGINS || 'http://localhost:5000'
@@ -110,27 +105,153 @@ function crearAplicacion({
     siguiente();
   });
 
-  // Payphone vuelve aquí después del pago (sin iniciar sesión). Se confirma
-  // el pago con Payphone de inmediato y se devuelve al usuario a la app.
-  aplicacion.get('/api/payphone/respuesta', async (solicitud, respuesta) => {
+  // Página HTML intermedia mínima para regresar a la app instalada en Android
+  // vía Deep Link (helpi://billetera/resultado) con respaldo manual "Volver a Helpi".
+  const responderRetornoPlataforma = (respuesta, { plataforma, estado, recargaId }) => {
     const app = (process.env.APP_URL || 'http://localhost:5000').replace(/\/+$/, '');
+    const estadoLimpio = encodeURIComponent(String(estado || 'error'));
+    const recargaParam = recargaId
+      ? `&recargaId=${encodeURIComponent(String(recargaId))}`
+      : '';
+
+    if (plataforma === 'android') {
+      const deepLink = `helpi://billetera/resultado?estado=${estadoLimpio}${recargaParam}`;
+      const titulo =
+        estado === 'exitosa'
+          ? 'Pago procesado'
+          : estado === 'cancelada'
+          ? 'Pago cancelado'
+          : estado === 'en_proceso'
+          ? 'Pago en proceso'
+          : 'Regresando a Helpi';
+      const descripcion =
+        estado === 'exitosa'
+          ? 'Tu recarga fue recibida. Vuelve a Helpi para ver tu saldo actualizado.'
+          : estado === 'cancelada'
+          ? 'El pago fue cancelado. No se realizó ningún cobro.'
+          : 'Toca el botón para volver a tu billetera en Helpi.';
+
+      respuesta.status(200).type('html').send(`<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Helpi · ${titulo}</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #F5F7FA; color: #102847; display: flex; min-height: 100vh; align-items: center; justify-content: center; padding: 24px; }
+    .card { background: #FFFFFF; border-radius: 18px; padding: 28px 24px; max-width: 380px; width: 100%; text-align: center; box-shadow: 0 8px 24px rgba(16, 40, 71, 0.08); }
+    h1 { margin: 0 0 10px; font-size: 20px; color: #102847; }
+    p { margin: 0 0 22px; font-size: 14px; line-height: 1.5; color: #596579; }
+    a.btn { display: inline-block; background: #008577; color: #FFFFFF; text-decoration: none; font-weight: 700; padding: 13px 24px; border-radius: 12px; font-size: 15px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${titulo}</h1>
+    <p>${descripcion}</p>
+    <a class="btn" id="volver" href="${deepLink}">Volver a Helpi</a>
+  </div>
+  <script>
+    setTimeout(function () { window.location.href = ${JSON.stringify(deepLink)}; }, 120);
+  </script>
+</body>
+</html>`);
+      return;
+    }
+
+    return respuesta.redirect(`${app}/?recarga=${estadoLimpio}${recargaParam}`);
+  };
+
+  // Webhook oficial de Stripe: debe recibir el cuerpo crudo ANTES de express.json()
+  // para validar la firma criptográfica con STRIPE_WEBHOOK_SECRET.
+  aplicacion.post(
+    '/api/stripe/webhook',
+    express.raw({ type: 'application/json', limit: '1mb' }),
+    async (solicitud, respuesta) => {
+      try {
+        if (!pasarela) {
+          return respuesta.status(503).json({
+            correcto: false,
+            mensaje: 'Stripe no está configurado en el servidor.',
+          });
+        }
+        const firma = solicitud.get('stripe-signature');
+        const evento = pasarela.construirEventoWebhook(solicitud.body, firma);
+        const resultado = await servicio.procesarEventoWebhookStripe(
+          evento,
+          pasarela,
+        );
+        return respuesta.status(200).json({ recibido: true, ...resultado });
+      } catch (error) {
+        const estado = error instanceof ErrorHelpi ? error.estado : 400;
+        return respuesta.status(estado).json({
+          correcto: false,
+          mensaje: error.message || 'No se pudo procesar el webhook de Stripe.',
+          ...(error?.code ? { codigo: error.code } : {}),
+        });
+      }
+    },
+  );
+
+  // Stripe redirige aquí después de completar Checkout (sin iniciar sesión).
+  // Se verifica la sesión directamente con Stripe y se redirige según la plataforma.
+  aplicacion.get('/api/stripe/respuesta', async (solicitud, respuesta) => {
+    const recargaId = String(solicitud.query.clientTransactionId || '').trim();
+    let plataforma = 'web';
 
     try {
-      const resultado = await servicio.confirmarRecargaPayphone(
+      const resultado = await servicio.confirmarRecarga(
         solicitud.query.id,
-        solicitud.query.clientTransactionId,
+        recargaId,
         pasarela,
+        { origen: 'retorno' },
       );
+      plataforma = resultado.plataforma ?? 'web';
 
       const estado =
         resultado.acreditada || resultado.motivo === 'ya_acreditada'
           ? 'exitosa'
+          : resultado.estado === 'en_procesamiento' || resultado.estado === 'pendiente'
+          ? 'en_proceso'
           : 'rechazada';
 
-      return respuesta.redirect(`${app}/?recarga=${estado}`);
+      return responderRetornoPlataforma(respuesta, {
+        plataforma,
+        estado,
+        recargaId,
+      });
     } catch (error) {
-      console.error('Error confirmando el pago:', error.message);
-      return respuesta.redirect(`${app}/?recarga=error`);
+      console.error('Error confirmando el pago con Stripe:', error.message);
+      if (recargaId) {
+        const rec = await almacen.get(`recargas/${recargaId}`).catch(() => null);
+        if (rec?.plataforma) plataforma = rec.plataforma;
+      }
+      return responderRetornoPlataforma(respuesta, {
+        plataforma,
+        estado: 'error',
+        recargaId,
+      });
+    }
+  });
+
+  // Stripe redirige aquí cuando el usuario cancela en Checkout.
+  aplicacion.get('/api/stripe/cancelado', async (solicitud, respuesta) => {
+    const recargaId = String(solicitud.query.clientTransactionId || '').trim();
+    try {
+      const resultado = await servicio.marcarRecargaCancelada(recargaId, pasarela);
+      const estado = resultado.estado === 'acreditada' ? 'exitosa' : 'cancelada';
+      return responderRetornoPlataforma(respuesta, {
+        plataforma: resultado.plataforma ?? 'web',
+        estado,
+        recargaId,
+      });
+    } catch (error) {
+      console.error('Error registrando cancelación de Stripe:', error.message);
+      return responderRetornoPlataforma(respuesta, {
+        plataforma: 'web',
+        estado: 'cancelada',
+        recargaId,
+      });
     }
   });
 
@@ -503,7 +624,11 @@ function crearAplicacion({
           identificador(solicitud),
           accion,
           solicitud.body.motivo,
-          { esAdmin: solicitud.usuario.admin === true },
+          {
+            esAdmin: solicitud.usuario.admin === true,
+            comisionPorcentajeEsperado:
+              solicitud.body?.comisionPorcentajeEsperado,
+          },
         ),
     );
   }
@@ -559,13 +684,19 @@ function crearAplicacion({
     ),
   );
 
-  // --- Billetera: saldo, recargas con Payphone y movimientos ---
+  // --- Billetera: saldo, recargas con Stripe (modo prueba) y movimientos ---
 
-  registrarRuta('get', '/billetera', async (solicitud) => ({
-    ...(await servicio.obtenerBilletera(solicitud.usuario.uid)),
-    // 'prueba' | 'stripe' | 'payphone' | null (sin pagos configurados)
-    modoPago: pasarela ? (pasarela.modo ?? 'payphone') : null,
-  }));
+  const enriquecerBilletera = (datos) => ({
+    ...datos,
+    modoPago: pasarela ? 'stripe' : null,
+    recargasDisponibles: Boolean(pasarela),
+    esModoPrueba: Boolean(pasarela),
+    webhookStripeConfigurado: Boolean(pasarela?.webhookConfigurado),
+  });
+
+  registrarRuta('get', '/billetera', async (solicitud) =>
+    enriquecerBilletera(await servicio.obtenerBilletera(solicitud.usuario.uid)),
+  );
 
   registrarRuta('post', '/billetera/recargas', (solicitud) =>
     servicio.crearRecarga(
@@ -574,18 +705,21 @@ function crearAplicacion({
       pasarela,
       {
         appUrl: process.env.APP_URL || 'http://localhost:5000',
-        // Dirección pública del servidor, a donde Payphone devuelve al usuario.
+        // Dirección pública del servidor a donde Stripe redirige al finalizar el pago.
         servidorUrl:
           process.env.SERVER_URL ||
           `${solicitud.get('x-forwarded-proto') || solicitud.protocol}://${solicitud.get('host')}`,
         correo: solicitud.usuario.email ?? null,
+        plataforma: solicitud.body.plataforma || 'web',
       },
     ),
   );
 
-  // Devuelve el saldo al día y marca como vencidas las recargas sin pagar.
-  registrarRuta('post', '/billetera/recargas/sincronizar', (solicitud) =>
-    servicio.sincronizarRecargas(solicitud.usuario.uid),
+  // Consulta en Stripe las sesiones pendientes del usuario y devuelve el saldo al día.
+  registrarRuta('post', '/billetera/recargas/sincronizar', async (solicitud) =>
+    enriquecerBilletera(
+      await servicio.sincronizarRecargas(solicitud.usuario.uid, pasarela),
+    ),
   );
 
   // --- Solicitud para ser proveedor (verificación con cédula) ---

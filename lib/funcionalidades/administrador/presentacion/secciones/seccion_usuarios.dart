@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../../nucleo/componentes/componentes_helpi.dart';
+import '../../../billetera/datos/estado_saldo.dart';
 import '../../datos/repositorio_admin.dart';
 import '../componentes/dialogos_admin.dart';
 import '../componentes/estilos_admin.dart';
@@ -959,7 +960,7 @@ class _EstadoSaldoUsuarioAdmin extends State<_SaldoUsuarioAdmin> {
                       ),
                       decoration: const InputDecoration(
                         labelText: 'Monto',
-                        prefixText: 'USD ',
+                        prefixText: '\$ ',
                       ),
                       onChanged: (_) => actualizar(() {}),
                     ),
@@ -1001,6 +1002,7 @@ class _EstadoSaldoUsuarioAdmin extends State<_SaldoUsuarioAdmin> {
 
     try {
       await widget.repo.ajustarSaldo(widget.uid, resultado.$1, resultado.$2);
+      EstadoSaldoHelpi.instancia.notificarCambio();
       if (!mounted) return;
       aviso(context, 'Saldo actualizado.');
       setState(() => _futuro = widget.repo.billeteraDe(widget.uid));

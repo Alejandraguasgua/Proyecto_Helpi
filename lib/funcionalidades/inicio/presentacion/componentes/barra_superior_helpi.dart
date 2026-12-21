@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../../../../nucleo/tema/colores_app.dart';
+import '../../../billetera/datos/repositorio_billetera.dart';
 
 /// Cabecera compartida de dos filas para los roles Solicitante y Prestador:
 /// - Fila 1 (Solicitante): Logotipo | Ubicación completa en cápsula | Fotografía.
@@ -563,10 +564,8 @@ class _PildoraSaldo extends StatelessWidget {
   final int saldoCentavos;
   final VoidCallback? alAbrirSaldo;
 
-  String _formatearMonto(int centavos) {
-    final texto = (centavos / 100).toStringAsFixed(2).replaceAll('.', ',');
-    return '\$$texto';
-  }
+  String _formatearMonto(int centavos) =>
+      RepositorioBilletera.dolares(centavos);
 
   @override
   Widget build(BuildContext context) {

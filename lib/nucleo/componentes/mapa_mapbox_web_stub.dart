@@ -33,6 +33,12 @@ class ControladorMapaMapboxWeb {
 
   Map<String, dynamic>? inspeccionarCamara() => null;
 
+  bool mostrarRuta(
+    List<double> destino,
+    List<double>? origen,
+    List<List<double>> camino,
+  ) => false;
+
   void ajustarZoom(double delta) {}
 
   void actualizarCirculo(double latitud, double longitud, double radioKm) {}

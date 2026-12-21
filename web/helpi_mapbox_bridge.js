@@ -456,6 +456,56 @@
     } catch (_) {}
   };
 
+  window.helpiRutaWeb = function (id, datos) {
+    const estado = mapas.get(id);
+    if (!estado || !estado.estiloCargado) return false;
+    const mapa = estado.mapa;
+    const [destino, origen, camino] = JSON.parse(datos);
+    const data = {
+      type: 'FeatureCollection',
+      features: camino.length < 2 ? [] : [{
+        type: 'Feature', properties: {},
+        geometry: { type: 'LineString', coordinates: camino },
+      }],
+    };
+    const fuente = mapa.getSource('helpi_ruta');
+    if (fuente) {
+      fuente.setData(data);
+    } else {
+      mapa.addSource('helpi_ruta', { type: 'geojson', data });
+      for (const [nombre, color, ancho] of [
+        ['borde', '#FFFFFF', 10], ['camino', '#087F8C', 6],
+      ]) {
+        mapa.addLayer({
+          id: 'helpi_ruta_' + nombre, type: 'line', source: 'helpi_ruta',
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: { 'line-color': color, 'line-width': ancho },
+        });
+      }
+    }
+    if (!estado.destino) {
+      estado.destino = new window.mapboxgl.Marker({ color: '#008577' })
+        .setLngLat(destino).addTo(mapa);
+    }
+    estado.destino.setLngLat(destino);
+    if (origen) {
+      window.helpiActualizarUsuarioWeb(id, origen[1], origen[0]);
+      const limites = new window.mapboxgl.LngLatBounds().extend(destino).extend(origen);
+      camino.forEach(punto => limites.extend(punto));
+      mapa.resize();
+      mapa.fitBounds(limites, {
+        padding: { top: 52, left: 28, right: 76, bottom: 45 },
+        maxZoom: 16, duration: 0, retainPadding: false,
+      });
+    } else {
+      if (estado.marcadorUsuario) estado.marcadorUsuario.remove();
+      estado.marcadorUsuario = null;
+      estado.usuarioPendiente = null;
+      mapa.jumpTo({ center: destino, zoom: 15 });
+    }
+    return true;
+  };
+
   window.helpiActualizarUsuarioWeb = function (id, lat, lng) {
     const estado = mapas.get(id);
     if (!estado) return;
@@ -568,6 +618,7 @@
       }
       for (const m of estado.marcadores) m.remove();
       if (estado.marcadorUsuario) estado.marcadorUsuario.remove();
+      if (estado.destino) estado.destino.remove();
       estado.mapa.remove();
     } catch (_) {}
     mapas.delete(id);
